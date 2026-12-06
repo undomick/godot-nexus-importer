@@ -4,7 +4,10 @@ extends RefCounted
 ## Tree walks and filesystem helpers shared by import processors and editor tools.
 
 const NEXUS_NODE_META := "NEXUS_NODE_METADATA"
-const NEXUS_MATERIAL_ID_KEY := "nexus_material_id"
+
+
+static func resonance_extension_active() -> bool:
+	return ClassDB.class_exists("ResonanceStaticGeometry")
 
 
 static func get_node_nexus_meta(node: Node) -> Dictionary:
@@ -41,9 +44,13 @@ static func _get_lod_name_regex() -> RegEx:
 
 
 ## Classify LOD / shadow mesh naming. Keys: base_name, lod_level, is_shadow, node_suffix, resource_suffix.
+## lod_level comes from nexus_lod_level when the export wrote it, else from the _LOD<n> name suffix.
 static func classify_lod_mesh_node(node: Node) -> Dictionary:
-	var is_shadow_meta := get_node_nexus_meta(node).get("nexus_is_shadow_proxy", false)
-	return classify_lod_node_name(str(node.name), is_shadow_meta)
+	var meta := get_node_nexus_meta(node)
+	var kind := classify_lod_node_name(str(node.name), meta.get("nexus_is_shadow_proxy", false))
+	if meta.has("nexus_lod_level"):
+		kind["lod_level"] = int(meta["nexus_lod_level"])
+	return kind
 
 
 static func classify_lod_node_name(node_name: String, is_shadow_proxy: bool = false) -> Dictionary:
@@ -82,16 +89,21 @@ static func classify_lod_node_name(node_name: String, is_shadow_proxy: bool = fa
 static func reroll_duplicate_uuid_markers(root: Node) -> void:
 	if root == null:
 		return
-	var seen: Dictionary = {}
+	var nodes: Array[Node] = []
+	var taken: Dictionary = {}
 	var stack: Array[Node] = [root]
 	while not stack.is_empty():
 		var node: Node = stack.pop_back()
 		for child in node.get_children():
 			stack.append(child)
-		_reroll_marker_uuid_if_duplicate(node, seen)
+		nodes.append(node)
+		taken[marker_uuid_from_node(node)] = true
+	var seen: Dictionary = {}
+	for node in nodes:
+		_reroll_marker_uuid_if_duplicate(node, seen, taken)
 
 
-static func _reroll_marker_uuid_if_duplicate(node: Node, seen: Dictionary) -> void:
+static func _reroll_marker_uuid_if_duplicate(node: Node, seen: Dictionary, taken: Dictionary) -> void:
 	var uuid_val := marker_uuid_from_node(node)
 	if uuid_val.is_empty():
 		return
@@ -107,7 +119,7 @@ static func _reroll_marker_uuid_if_duplicate(node: Node, seen: Dictionary) -> vo
 	if not node_asset.is_empty() and keeper_asset.is_empty():
 		seen[uuid_val] = node
 		_set_marker_asset_id_on_node(keeper, node_asset)
-		var swapped_uuid := _generate_unique_marker_uuid(seen)
+		var swapped_uuid := _derive_unique_marker_uuid(uuid_val, taken)
 		_set_marker_uuid_on_node(keeper, swapped_uuid)
 		seen[swapped_uuid] = keeper
 		return
@@ -115,16 +127,20 @@ static func _reroll_marker_uuid_if_duplicate(node: Node, seen: Dictionary) -> vo
 	if node_asset.is_empty() and not keeper_asset.is_empty():
 		_set_marker_asset_id_on_node(node, keeper_asset)
 
-	var new_uuid := _generate_unique_marker_uuid(seen)
+	var new_uuid := _derive_unique_marker_uuid(uuid_val, taken)
 	_set_marker_uuid_on_node(node, new_uuid)
 	seen[new_uuid] = node
 
 
-static func _generate_unique_marker_uuid(taken: Dictionary) -> String:
-	var candidate := ""
-	while candidate.is_empty() or taken.has(candidate):
-		candidate = "obj_%d_%d" % [Time.get_ticks_usec(), randi()]
-	return candidate
+## Derived from stable data so every import of the same glTF gives the same uuid.
+static func _derive_unique_marker_uuid(uuid_val: String, taken: Dictionary) -> String:
+	var suffix := 2
+	var derived := "%s_%d" % [uuid_val, suffix]
+	while taken.has(derived):
+		suffix += 1
+		derived = "%s_%d" % [uuid_val, suffix]
+	taken[derived] = true
+	return derived
 
 
 static func _set_marker_uuid_on_node(node: Node, new_uuid: String) -> void:
@@ -172,10 +188,43 @@ static func instantiate_scene_reference(scene_path: String) -> Node:
 	return instance
 
 
+## Both nodes must be in root's tree; each child keeps its transform relative to root.
+static func move_children(from: Node, to: Node, root: Node) -> void:
+	var to_root := NexusTransformSanitize.transform_relative_to(root, to)
+	for child in from.get_children():
+		var child_root := NexusTransformSanitize.transform_relative_to(root, child)
+		# Clearing the owner first avoids Godot's "owner inconsistent" warning on add_child;
+		# the descendants keep theirs across remove_child.
+		var child_owner := child.owner
+		child.owner = null
+		from.remove_child(child)
+		to.add_child(child)
+		child.owner = child_owner
+		if child is Node3D:
+			child.transform = to_root.affine_inverse() * child_root
+
+
+## Adds new_node under new_parent, moves old's children to it and frees old.
+static func replace_node_keeping_children(
+	old: Node, new_node: Node, new_parent: Node, root: Node
+) -> void:
+	# new_node takes old's name, which is still taken while old is a sibling.
+	var new_name := new_node.name
+	new_parent.add_child(new_node)
+	new_node.owner = root
+	move_children(old, new_node, root)
+	old.get_parent().remove_child(old)
+	old.free()
+	new_node.name = new_name
+
+
+## Does not enter instanced scenes: their animations belong to the instanced asset.
 static func find_animation_player(root: Node) -> AnimationPlayer:
 	if root is AnimationPlayer:
 		return root
 	for child in root.get_children():
+		if not child.scene_file_path.is_empty():
+			continue
 		var found = find_animation_player(child)
 		if found:
 			return found
@@ -351,6 +400,8 @@ static func resolve_packed_scene_path(candidate: String) -> String:
 		if path.is_empty() or seen.has(path):
 			continue
 		seen[path] = true
+		if path == normalized and not NexusFirstImport.gltf_import_done(normalized):
+			continue
 		if ResourceLoader.exists(path):
 			return path
 	return ""
@@ -476,14 +527,8 @@ static func collect_asset_ids_from_gltf(gltf_path: String) -> Array[String]:
 	var result: Array[String] = []
 	if gltf_path.is_empty() or not NexusUtils.is_gltf_container_path(gltf_path):
 		return result
-	var json_text := NexusUtils.get_gltf_json_text(gltf_path)
-	if json_text.is_empty():
-		return result
-	var json = JSON.new()
-	if json.parse(json_text) != OK:
-		return result
-	var gltf = json.get_data()
-	if gltf == null or not gltf is Dictionary:
+	var gltf := NexusUtils.get_gltf_json(gltf_path)
+	if gltf.is_empty():
 		return result
 	var nodes = gltf.get("nodes", [])
 	if not nodes is Array:
@@ -557,6 +602,8 @@ static func dependency_scene_ready(gltf_path: String) -> bool:
 	var import_path := gltf_path + ".import"
 	if not FileAccess.file_exists(import_path):
 		return false
+	if not NexusFirstImport.gltf_import_done(gltf_path):
+		return false
 	return FileAccess.get_modified_time(gltf_path) <= FileAccess.get_modified_time(import_path)
 
 
@@ -615,39 +662,6 @@ static func composition_dependencies_ready(gltf_path: String) -> bool:
 	return are_dependency_scenes_ready(filtered)
 
 
-const NEXUS_NODE_EXTRA_MERGE_KEYS := [
-	"nexus_visibility_range",
-	"nexus_bone_attachment",
-]
-
-const NEXUS_NODE_METADATA_MERGE_KEYS := [
-	"nexus_light",
-	"nexus_camera",
-	"nexus_asset_id",
-	"nexus_placeholder_path",
-	"nexus_is_anim_anchor",
-	"nexus_is_lod",
-	"nexus_nested_collection",
-	"nexus_nested_collection_name",
-	"nexus_nested_root_type",
-	"nexus_nested_collision_layer",
-	"nexus_nested_collision_mask",
-	"nexus_nested_physics_material_path",
-	"nexus_nested_rigid_body_settings",
-	"nexus_nested_vehicle_body_settings",
-	"nexus_nested_animatable_sync_to_physics",
-	"nexus_curve",
-	"nexus_collision_dims",
-	"nexus_mesh_collision_shape",
-	"nexus_resonance_material_path",
-	"nexus_metadata",
-	"nexus_uv_layers",
-	"discard_mesh",
-	"visible",
-	"cast_shadow",
-]
-
-
 static func is_composition_gltf(gltf_path: String) -> bool:
 	if gltf_path.is_empty() or not FileAccess.file_exists(gltf_path):
 		return false
@@ -668,24 +682,36 @@ static func composition_scene_is_complete(root: Node, _scene_meta: Dictionary) -
 static func instancing_scene_is_complete(root: Node, _scene_meta: Dictionary) -> bool:
 	if root == null:
 		return false
-	return not _root_has_unresolved_placeholders(root)
+	return not has_resolvable_placeholders(root)
 
 
-static func _root_has_unresolved_placeholders(root: Node) -> bool:
+## True when an instance marker is still a placeholder although its target scene exists.
+static func has_resolvable_placeholders(root: Node) -> bool:
+	if root == null:
+		return false
 	var stack: Array[Node] = [root]
 	while not stack.is_empty():
 		var node: Node = stack.pop_back()
-		if not node.scene_file_path.is_empty():
-			for child in node.get_children():
-				stack.append(child)
-			continue
-		var node_meta := get_node_nexus_meta(node)
-		if not node_meta.is_empty():
-			if node_meta.has("nexus_asset_id") or node_meta.has("nexus_placeholder_path"):
-				return true
 		for child in node.get_children():
 			stack.append(child)
+		if not node.scene_file_path.is_empty():
+			continue
+		if _marker_target_exists(get_node_nexus_meta(node)):
+			return true
 	return false
+
+
+static func _marker_target_exists(node_meta: Dictionary) -> bool:
+	var placeholder_path := str(node_meta.get("nexus_placeholder_path", "")).strip_edges()
+	if not placeholder_path.is_empty():
+		return not resolve_packed_scene_path(placeholder_path).is_empty()
+	var asset_id := str(node_meta.get("nexus_asset_id", "")).strip_edges()
+	if asset_id.is_empty():
+		return false
+	var gltf_path := NexusAssetIndexLookup.gltf_path_for_asset_id(asset_id)
+	if gltf_path.is_empty() or not FileAccess.file_exists(gltf_path):
+		return false
+	return not resolve_instanced_scene_path(gltf_path).is_empty()
 
 
 static func is_animation_lib_gltf(gltf_path: String) -> bool:
@@ -772,7 +798,7 @@ static func sort_gltf_paths_with_placeholder_defer(paths: Array) -> Array[String
 static func gltf_needs_reimport(gltf_path: String) -> bool:
 	if gltf_path.is_empty() or not FileAccess.file_exists(gltf_path):
 		return false
-	if nexus_import_config_needs_fix(gltf_path):
+	if NexusImportConfig.nexus_import_config_needs_fix(gltf_path):
 		return true
 	var import_path := gltf_path + ".import"
 	if not FileAccess.file_exists(import_path):
@@ -793,15 +819,10 @@ static func is_gltf_stale_for_catchup(
 	if gltf_mtime > import_mtime:
 		return true
 	var index_hash := str(index_entry.get("content_hash", "")).strip_edges()
-	if NexusImportState.is_unchanged_since_import(gltf_path, index_hash):
-		return false
-	# Godot import sidecar is current: not stale even when asset_index.json hash moved.
-	if gltf_mtime <= import_mtime:
+	# The import sidecar is current: not stale even when the asset_index.json hash moved.
+	if not NexusImportState.is_unchanged_since_import(gltf_path, index_hash):
 		NexusImportState.mark_imported(gltf_path, index_hash)
-		return false
-	if not index_hash.is_empty() and NexusImportState.has_entry(gltf_path):
-		return true
-	return true
+	return false
 
 
 static func find_indexed_dependents_for_changed_gltfs(changed_paths: Array) -> Array[String]:
@@ -871,79 +892,6 @@ static func find_indexed_dependents_for_changed_gltfs(changed_paths: Array) -> A
 	return result
 
 
-static func nexus_import_config_needs_fix(gltf_path: String) -> bool:
-	var meta := NexusUtils.get_nexus_metadata(gltf_path)
-	if meta.is_empty():
-		return false
-	var import_path := gltf_path + ".import"
-	if not FileAccess.file_exists(import_path):
-		return true
-	var loaded := NexusUtils.load_text_config(import_path)
-	if not loaded.ok:
-		return true
-	return import_config_has_drift(gltf_path, loaded.config, meta)
-
-
-static func import_config_has_drift(
-	gltf_path: String, import_config: ConfigFile, meta: Dictionary
-) -> bool:
-	return _sync_import_config_params(gltf_path, import_config, meta, false)
-
-
-static func apply_desired_import_config_params(
-	gltf_path: String, import_config: ConfigFile, meta: Dictionary
-) -> bool:
-	return _sync_import_config_params(gltf_path, import_config, meta, true)
-
-
-static func _sync_import_config_params(
-	gltf_path: String, import_config: ConfigFile, meta: Dictionary, do_write: bool
-) -> bool:
-	var drifted := false
-	if import_config.get_value("params", "import_script/path", "") != NexusPaths.IMPORT_POST_PROCESSOR:
-		drifted = true
-		if do_write:
-			import_config.set_value("params", "import_script/path", NexusPaths.IMPORT_POST_PROCESSOR)
-	if meta.has("root_type"):
-		var desired_root := nexus_root_type_to_class_name(str(meta.get("root_type", "")))
-		if import_config.get_value("params", "nodes/root_type", "") != desired_root:
-			drifted = true
-			if do_write:
-				import_config.set_value("params", "nodes/root_type", desired_root)
-	if gltf_has_custom_lods(gltf_path):
-		if import_config.get_value("params", "meshes/generate_lods", true):
-			drifted = true
-			if do_write:
-				import_config.set_value("params", "meshes/generate_lods", false)
-	var light_mode = meta.get("nexus_light_bake_mode", -1)
-	if light_mode != -1:
-		var desired_light := 2 if light_mode == 1 else 0
-		if import_config.get_value("params", "meshes/light_baking", 0) != desired_light:
-			drifted = true
-			if do_write:
-				import_config.set_value("params", "meshes/light_baking", desired_light)
-	if gltf_has_tangent_attributes(gltf_path):
-		if import_config.get_value("params", "meshes/ensure_tangents", true):
-			drifted = true
-			if do_write:
-				import_config.set_value("params", "meshes/ensure_tangents", false)
-	return drifted
-
-
-static func gltf_has_custom_lods(gltf_path: String) -> bool:
-	if gltf_path.is_empty() or not FileAccess.file_exists(gltf_path):
-		return false
-	var json_text := NexusUtils.get_gltf_json_text(gltf_path)
-	return not json_text.is_empty() and "nexus_is_lod" in json_text
-
-
-static func gltf_has_tangent_attributes(gltf_path: String) -> bool:
-	if gltf_path.is_empty() or not FileAccess.file_exists(gltf_path):
-		return false
-	var json_text := NexusUtils.get_gltf_json_text(gltf_path)
-	return not json_text.is_empty() and "\"TANGENT\"" in json_text
-
-
 static func discover_unindexed_composition_gltfs(asset_index: Dictionary) -> Array[String]:
 	var indexed_paths: Dictionary = {}
 	for entry in asset_index.values():
@@ -977,14 +925,8 @@ static func discover_unindexed_composition_gltfs(asset_index: Dictionary) -> Arr
 static func is_thin_composition_gltf(gltf_path: String) -> bool:
 	if not is_composition_gltf(gltf_path):
 		return true
-	var json_text := NexusUtils.get_gltf_json_text(gltf_path)
-	if json_text.is_empty():
-		return false
-	var json = JSON.new()
-	if json.parse(json_text) != OK:
-		return false
-	var gltf = json.get_data()
-	if gltf == null or not gltf is Dictionary:
+	var gltf := NexusUtils.get_gltf_json(gltf_path)
+	if gltf.is_empty():
 		return false
 	var nodes = gltf.get("nodes", [])
 	if not nodes is Array:
@@ -1039,10 +981,20 @@ static func _composition_scene_root_indices(gltf: Dictionary) -> Array[int]:
 	var roots = scene.get("nodes", [])
 	if not roots is Array:
 		return result
-	for root_index in roots:
-		if root_index is int:
+	for value in roots:
+		var root_index := _gltf_node_index(value)
+		if root_index >= 0:
 			result.append(root_index)
 	return result
+
+
+## JSON.parse returns every number as a float. -1 when the value is not a whole node index.
+static func _gltf_node_index(value: Variant) -> int:
+	if value is int:
+		return value
+	if value is float and value >= 0.0 and value == floorf(value):
+		return int(value)
+	return -1
 
 
 static func _node_is_instance_marker(node: Dictionary) -> bool:
@@ -1065,9 +1017,8 @@ static func _composition_marker_has_mesh_descendants(gltf: Dictionary, marker_in
 	if not marker is Dictionary:
 		return false
 	var descendants: Array[int] = []
-	for child_index in marker.get("children", []):
-		if child_index is int:
-			_collect_gltf_node_descendants(gltf, child_index, descendants)
+	for value in marker.get("children", []):
+		_collect_gltf_node_descendants(gltf, _gltf_node_index(value), descendants)
 	for descendant_index in descendants:
 		var node = nodes[descendant_index]
 		if node is Dictionary and node.has("mesh"):
@@ -1085,138 +1036,6 @@ static func _collect_gltf_node_descendants(gltf: Dictionary, root_index: int, in
 	var node = nodes[root_index]
 	if not node is Dictionary:
 		return
-	for child_index in node.get("children", []):
-		if child_index is int:
-			_collect_gltf_node_descendants(gltf, child_index, into)
+	for value in node.get("children", []):
+		_collect_gltf_node_descendants(gltf, _gltf_node_index(value), into)
 
-
-static func inject_nexus_node_extras_from_gltf(root: Node, gltf_path: String) -> void:
-	if gltf_path.is_empty() or not NexusUtils.is_gltf_container_path(gltf_path):
-		return
-	var json_text := NexusUtils.get_gltf_json_text(gltf_path)
-	if json_text.is_empty():
-		return
-	var json = JSON.new()
-	if json.parse(json_text) != OK:
-		return
-	var gltf = json.get_data()
-	if gltf == null or not gltf is Dictionary:
-		return
-	var nodes = gltf.get("nodes", [])
-	var name_to_extras: Dictionary = {}
-	var duplicate_names: Dictionary = {}
-	for n in nodes:
-		if not n is Dictionary:
-			continue
-		var extras = n.get("extras", {})
-		if not extras is Dictionary or extras.is_empty():
-			continue
-		var nm = n.get("name", "")
-		if nm.is_empty():
-			continue
-		if not (extras.has(NEXUS_NODE_META) or extras.has("nexus_visibility_range")):
-			continue
-		if name_to_extras.has(nm) or duplicate_names.has(nm):
-			# Name-keyed matching cannot disambiguate; skip rather than inject wrong extras.
-			if not duplicate_names.has(nm):
-				push_warning(
-					"Nexus: duplicate glTF node name '%s' in %s; skipping node extras inject for that name"
-					% [nm, gltf_path]
-				)
-			duplicate_names[nm] = true
-			name_to_extras.erase(nm)
-			continue
-		name_to_extras[nm] = extras
-	if name_to_extras.is_empty():
-		return
-	var stack: Array = [root]
-	while not stack.is_empty():
-		var nd: Node = stack.pop_back()
-		if nd.name in name_to_extras:
-			var from_gltf: Dictionary = name_to_extras[nd.name]
-			var existing: Dictionary = nd.get_meta("extras", {}) if nd.has_meta("extras") else {}
-			if not existing is Dictionary:
-				existing = {}
-			var merged := existing.duplicate(true)
-			if from_gltf.has(NEXUS_NODE_META):
-				var from_node_meta: Dictionary = from_gltf[NEXUS_NODE_META]
-				if from_node_meta is Dictionary:
-					if merged.has(NEXUS_NODE_META) and merged[NEXUS_NODE_META] is Dictionary:
-						merged[NEXUS_NODE_META] = _merge_nexus_node_metadata(
-							merged[NEXUS_NODE_META], from_node_meta
-						)
-					elif not merged.has(NEXUS_NODE_META):
-						merged[NEXUS_NODE_META] = from_node_meta.duplicate(true)
-			for key in NEXUS_NODE_EXTRA_MERGE_KEYS:
-				if from_gltf.has(key):
-					merged[key] = from_gltf[key]
-			nd.set_meta("extras", merged)
-		for i in range(nd.get_child_count() - 1, -1, -1):
-			stack.append(nd.get_child(i))
-
-
-## Mirrors inject_nexus_node_extras_from_gltf for materials. Godot does not
-## reliably surface glTF material `extras` (notably for embedded .glb) as
-## Material metadata, so material_processor's index lookup would silently skip
-## the surface. Restore nexus_material_id by matching the glTF material `name`,
-## which Godot keeps on the imported Material as resource_name.
-static func inject_nexus_material_extras_from_gltf(root: Node, gltf_path: String) -> void:
-	if gltf_path.is_empty() or not NexusUtils.is_gltf_container_path(gltf_path):
-		return
-	var json_text := NexusUtils.get_gltf_json_text(gltf_path)
-	if json_text.is_empty():
-		return
-	var json = JSON.new()
-	if json.parse(json_text) != OK:
-		return
-	var gltf = json.get_data()
-	if gltf == null or not gltf is Dictionary:
-		return
-	var materials = gltf.get("materials", [])
-	if not materials is Array or materials.is_empty():
-		return
-	var name_to_id: Dictionary = {}
-	for m in materials:
-		if not m is Dictionary:
-			continue
-		var extras = m.get("extras", {})
-		if not extras is Dictionary or not extras.has(NEXUS_MATERIAL_ID_KEY):
-			continue
-		var mname := str(m.get("name", "")).strip_edges()
-		if mname.is_empty():
-			continue
-		name_to_id[mname] = str(extras[NEXUS_MATERIAL_ID_KEY])
-	if name_to_id.is_empty():
-		return
-	var visited: Dictionary = {}
-	var stack: Array = [root]
-	while not stack.is_empty():
-		var nd: Node = stack.pop_back()
-		if nd is MeshInstance3D and is_instance_valid(nd.mesh):
-			for i in range(nd.mesh.get_surface_count()):
-				var mat: Material = nd.mesh.surface_get_material(i)
-				if not is_instance_valid(mat):
-					continue
-				var iid := mat.get_instance_id()
-				if visited.has(iid):
-					continue
-				visited[iid] = true
-				var existing = mat.get_meta("extras", {}) if mat.has_meta("extras") else {}
-				if existing is Dictionary and existing.has(NEXUS_MATERIAL_ID_KEY):
-					continue
-				var mat_name := str(mat.resource_name).strip_edges()
-				if not name_to_id.has(mat_name):
-					continue
-				var merged: Dictionary = existing.duplicate(true) if existing is Dictionary else {}
-				merged[NEXUS_MATERIAL_ID_KEY] = name_to_id[mat_name]
-				mat.set_meta("extras", merged)
-		for i in range(nd.get_child_count() - 1, -1, -1):
-			stack.append(nd.get_child(i))
-
-
-static func _merge_nexus_node_metadata(existing: Dictionary, from_gltf: Dictionary) -> Dictionary:
-	var merged := existing.duplicate(true)
-	for key in NEXUS_NODE_METADATA_MERGE_KEYS:
-		if from_gltf.has(key) and not merged.has(key):
-			merged[key] = from_gltf[key]
-	return merged

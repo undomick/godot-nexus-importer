@@ -1,9 +1,12 @@
 @tool
-extends Object
+extends RefCounted
 
 const MIN_NEAR := 0.01
 const MAX_FAR := 100000.0
 const MAX_FAR_NEAR_RATIO := 100000.0
+const GODOT_SENSOR_HEIGHT_MM := 24.0
+const DEFAULT_ASPECT_RATIO := 16.0 / 9.0
+const BLENDER_SENSOR_HEIGHT_MM := 24.0
 
 
 func process(node: Node, node_meta: Dictionary) -> bool:
@@ -41,11 +44,12 @@ func _apply_perspective_physical(node: Camera3D, data: Dictionary) -> void:
 	var attrs = node.attributes as CameraAttributesPhysical
 	if not attrs:
 		attrs = CameraAttributesPhysical.new()
-		node.attributes = attrs
 
-	attrs.frustum_focal_length = data.get("focal_length", 50.0)
+	attrs.frustum_focal_length = _godot_focal_length(data)
 	attrs.frustum_near = node.near
 	attrs.frustum_far = node.far
+	# Assigning the attributes overwrites near, far and fov with the frustum values.
+	node.attributes = attrs
 
 	if data.get("dof_enabled", false):
 		attrs.frustum_focus_distance = data.get("focus_distance", 10.0)
@@ -54,3 +58,22 @@ func _apply_perspective_physical(node: Camera3D, data: Dictionary) -> void:
 		attrs.exposure_aperture = 16.0
 	
 	print_verbose("Nexus Camera: Updated '%s' (Perspective, Lens: %.1fmm)" % [node.name, attrs.frustum_focal_length])
+
+
+# CameraAttributesPhysical assumes a 24 mm tall sensor and keeps the height fixed, so the
+# Blender lens is scaled to give the same vertical field of view at the exported aspect.
+func _godot_focal_length(data: Dictionary) -> float:
+	var focal_length := float(data.get("focal_length", 50.0))
+	return focal_length * GODOT_SENSOR_HEIGHT_MM / _vertical_sensor_mm(data)
+
+
+func _vertical_sensor_mm(data: Dictionary) -> float:
+	var sensor_width := float(data.get("sensor_width", 36.0))
+	var aspect := float(data.get("aspect_ratio", DEFAULT_ASPECT_RATIO))
+	match data.get("sensor_fit", "AUTO"):
+		"VERTICAL":
+			return float(data.get("sensor_height", BLENDER_SENSOR_HEIGHT_MM))
+		"HORIZONTAL":
+			return sensor_width / aspect
+	# AUTO fits the sensor width to the longer side of the frame.
+	return sensor_width / maxf(aspect, 1.0)

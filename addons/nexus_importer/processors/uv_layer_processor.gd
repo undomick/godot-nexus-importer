@@ -1,5 +1,5 @@
 @tool
-extends Object
+extends RefCounted
 
 func process(node: Node, meta: Dictionary) -> void:
 	if not node is MeshInstance3D:

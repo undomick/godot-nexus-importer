@@ -1,5 +1,5 @@
 @tool
-extends Object
+extends RefCounted
 
 ## Targets may be StandardMaterial3D, ORMMaterial3D, or ShaderMaterial (.tres + .gdshader from shader graph convert).
 ## For material_pipeline=gltf, externalize_embedded writes editable .tres sidecars next to the GLB.
@@ -13,8 +13,10 @@ var _warned_versions: Dictionary = {}
 var _externalize_cache: Dictionary = {}
 ## Reserved sidecar paths for this import (avoid name collisions before files exist).
 var _externalize_claimed_paths: Dictionary = {}
-## True when material_index relative_path was rewritten (.tres -> .material).
-var _index_dirty: bool = false
+## Old relative_path -> .material relative_path, not yet written to material_index.json.
+var _index_path_updates: Dictionary = {}
+## Source mesh -> mesh after the swap or externalize pass, so nodes that share a mesh keep sharing it.
+var _swapped_meshes: Dictionary = {}
 static var _pending_fs_paths: Array[String] = []
 
 func _load_material_index() -> bool:
@@ -22,7 +24,7 @@ func _load_material_index() -> bool:
 	if not FileAccess.file_exists(path):
 		_index_mtime = -1
 		_material_index = {}
-		_index_dirty = false
+		_index_path_updates.clear()
 		return false
 
 	var mtime := FileAccess.get_modified_time(path)
@@ -31,36 +33,41 @@ func _load_material_index() -> bool:
 
 	var load_result := NexusUtils.try_load_index_json(path, "material_index.json")
 	if not load_result.ok:
-		if load_result.error.contains("not valid JSON") or load_result.error.contains("root must be"):
-			push_error("Nexus Material: %s" % load_result.error)
 		_index_mtime = -1
 		_material_index = {}
-		_index_dirty = false
+		_index_path_updates.clear()
 		return false
 
 	_material_index = load_result.entries
 	_index_mtime = mtime
-	_index_dirty = false
+	_index_path_updates.clear()
 	return not _material_index.is_empty()
 
+## Applies the path updates to material_index.json as it is on disk now, so entries Blender wrote
+## since the index was loaded are kept.
 func flush_index_if_dirty() -> void:
-	if not _index_dirty:
+	if _index_path_updates.is_empty():
 		return
 	var path := NexusPaths.material_index_path()
-	if not NexusUtils.atomic_write_index_json(path, _material_index, "material_index.json"):
-		push_warning("Nexus Material: Failed to write material_index.json after .material conversion.")
+	var load_result := NexusUtils.try_load_index_json(path, "material_index.json")
+	if not load_result.ok:
+		push_warning("Nexus Material: Not updating material_index.json: %s" % load_result.error)
 		return
-	_index_dirty = false
-	if FileAccess.file_exists(path):
-		_index_mtime = FileAccess.get_modified_time(path)
-
-func _mark_index_dirty() -> void:
-	_index_dirty = true
+	var entries: Dictionary = load_result.entries
+	for entry in entries.values():
+		var old_rel := str(entry.get("relative_path", ""))
+		if _index_path_updates.has(old_rel):
+			entry["relative_path"] = _index_path_updates[old_rel]
+	if not NexusUtils.atomic_write_index_json(path, entries, "material_index.json"):
+		return
+	_index_path_updates.clear()
+	_material_index = entries
+	_index_mtime = FileAccess.get_modified_time(path)
 
 func _delete_tres_file(path: String) -> void:
 	if path.is_empty() or not path.ends_with(".tres"):
 		return
-	if not FileAccess.file_exists(path):
+	if not FileAccess.file_exists(path) or NexusBatchLock.is_active():
 		return
 	var abs_path := ProjectSettings.globalize_path(path)
 	var err := DirAccess.remove_absolute(abs_path)
@@ -105,10 +112,11 @@ func flush_pending_filesystem_updates() -> void:
 
 func _point_index_at_material(mat_entry: Dictionary, mat_path: String) -> void:
 	var rel := mat_path.replace("res://", "")
-	if str(mat_entry.get("relative_path", "")) == rel:
+	var old_rel := str(mat_entry.get("relative_path", ""))
+	if old_rel == rel:
 		return
 	mat_entry["relative_path"] = rel
-	_mark_index_dirty()
+	_index_path_updates[old_rel] = rel
 
 func _reload_saved_material(mat_path: String, saved: Material) -> void:
 	var mode := ResourceLoader.CACHE_MODE_REPLACE
@@ -137,6 +145,11 @@ func _convert_to_material_if_needed(resource_path: String, mat_entry: Dictionary
 			return mat_path
 		return resource_path
 
+	# The editor loads a .tres with a missing texture as an empty slot, so converting before the
+	# textures are imported would save the .material without them and delete the .tres.
+	if not _dependencies_imported(tres_path):
+		return mat_path if _file_on_disk(mat_path) else resource_path
+
 	var main_mat = ResourceLoader.load(tres_path, "", ResourceLoader.CACHE_MODE_REPLACE)
 	if not is_instance_valid(main_mat):
 		push_warning("Nexus Material: Could not load '%s' for .material conversion." % tres_path)
@@ -158,6 +171,28 @@ func _convert_to_material_if_needed(resource_path: String, mat_entry: Dictionary
 	_point_index_at_material(mat_entry, mat_path)
 	_touch_editor_files(touched)
 	return mat_path
+
+func _dependencies_imported(resource_path: String) -> bool:
+	for dependency in ResourceLoader.get_dependencies(resource_path):
+		var path := dependency.get_slice("::", 2) if dependency.contains("::") else dependency
+		if not _dependency_imported(path):
+			return false
+	return true
+
+func _dependency_imported(path: String) -> bool:
+	var sidecar_path := path + ".import"
+	if not FileAccess.file_exists(sidecar_path):
+		return ResourceLoader.exists(path)
+	var sidecar := ConfigFile.new()
+	if sidecar.load(sidecar_path) != OK:
+		return false
+	var dest_files: Array = sidecar.get_value("deps", "dest_files", [])
+	if dest_files.is_empty():
+		return false
+	for dest in dest_files:
+		if not FileAccess.file_exists(str(dest)):
+			return false
+	return true
 
 func _save_pass1_material(main_mat: Material) -> String:
 	if not (main_mat is ShaderMaterial) or not (main_mat.next_pass is ShaderMaterial):
@@ -191,6 +226,8 @@ func _save_pass1_material(main_mat: Material) -> String:
 
 ## Editor hook: convert MAT entries when a .tres is already on disk, without a glTF reimport.
 func convert_exported_materials() -> void:
+	if NexusBatchLock.is_active():
+		return
 	if not _load_material_index():
 		return
 	for mat_id in _material_index.keys():
@@ -214,6 +251,9 @@ func process(node: Node, stats: Dictionary) -> void:
 		return
 	if not _load_material_index():
 		return
+	var source_mesh: Mesh = node.mesh
+	if _reuse_swapped_mesh(node):
+		return
 
 	var mesh_was_duplicated = false
 	var swapped_count = 0
@@ -223,9 +263,9 @@ func process(node: Node, stats: Dictionary) -> void:
 		if not is_instance_valid(current_material) or not current_material.has_meta("extras"):
 			continue
 		var extras = current_material.get_meta("extras")
-		if not extras is Dictionary or not extras.has(NexusSceneUtils.NEXUS_MATERIAL_ID_KEY):
+		if not extras is Dictionary or not extras.has(NexusGltfExtras.NEXUS_MATERIAL_ID_KEY):
 			continue
-		var mat_id = extras[NexusSceneUtils.NEXUS_MATERIAL_ID_KEY]
+		var mat_id = extras[NexusGltfExtras.NEXUS_MATERIAL_ID_KEY]
 		var mat_entry = _material_index.get(mat_id, {})
 		if not mat_entry is Dictionary:
 			continue
@@ -248,9 +288,20 @@ func process(node: Node, stats: Dictionary) -> void:
 			_ensure_mesh_vertex_colors(node)
 		swapped_count += 1
 
+	_swapped_meshes[source_mesh] = node.mesh
 	stats.materials += swapped_count
 
+func _reuse_swapped_mesh(node: MeshInstance3D) -> bool:
+	if not _swapped_meshes.has(node.mesh):
+		return false
+	node.mesh = _swapped_meshes[node.mesh]
+	return true
+
+func begin_swap_pass() -> void:
+	_swapped_meshes.clear()
+
 func begin_externalize_pass() -> void:
+	_swapped_meshes.clear()
 	_externalize_cache.clear()
 	_externalize_claimed_paths.clear()
 
@@ -258,6 +309,9 @@ func externalize_embedded(node: Node, gltf_path: String, stats: Dictionary) -> v
 	if not node is MeshInstance3D or not is_instance_valid(node.mesh):
 		return
 	if gltf_path.is_empty() or not NexusUtils.is_gltf_container_path(gltf_path):
+		return
+	var source_mesh: Mesh = node.mesh
+	if _reuse_swapped_mesh(node):
 		return
 
 	var mesh_was_duplicated := false
@@ -280,6 +334,7 @@ func externalize_embedded(node: Node, gltf_path: String, stats: Dictionary) -> v
 		node.mesh.surface_set_material(i, external_material)
 		externalized_count += 1
 
+	_swapped_meshes[source_mesh] = node.mesh
 	stats.materials += externalized_count
 
 func _resolve_externalized_material(
@@ -306,6 +361,7 @@ func _resolve_externalized_material(
 		var loaded := ResourceLoader.load(tres_path, "", ResourceLoader.CACHE_MODE_REPLACE)
 		if loaded is Material and is_instance_valid(loaded):
 			_check_shader_convert_version(loaded, tres_path)
+			_sync_vertex_color_flag(source, loaded, tres_path)
 			_externalize_cache[cache_key] = loaded
 			_externalize_claimed_paths[tres_path] = true
 			return loaded
@@ -337,6 +393,17 @@ func _resolve_externalized_material(
 			fs.update_file(tres_path)
 
 	return saved
+
+## The sidecar keeps the user's edits, except the vertex color flag, which follows the export.
+func _sync_vertex_color_flag(source: Material, sidecar: Material, tres_path: String) -> void:
+	if not (source is BaseMaterial3D and sidecar is BaseMaterial3D):
+		return
+	if sidecar.vertex_color_use_as_albedo == source.vertex_color_use_as_albedo:
+		return
+	sidecar.vertex_color_use_as_albedo = source.vertex_color_use_as_albedo
+	var err := ResourceSaver.save(sidecar, tres_path)
+	if err != OK:
+		push_warning("Nexus Material: Could not update '%s' (%s)." % [tres_path, error_string(err)])
 
 ## Prefer stem_Name.tres; if that path is already claimed by another material this pass,
 ## append _2, _3, ... Existing on-disk files are the preserve target for that name.
@@ -373,44 +440,70 @@ func _check_shader_convert_version(material: Material, mat_id: String) -> void:
 
 ## Godot 4.4+ can import vertex colors but fail to bind them to spatial shader COLOR.
 ## Rebuild surfaces with explicit PackedColorArray when a converted shader reads them.
+## Only rebuilds when the arrays change, because a rebuild cannot keep everything:
+## surface_get_blend_shape_arrays fails on compressed surfaces, and fixing normals reorders vertices.
 func _ensure_mesh_vertex_colors(node: MeshInstance3D) -> void:
 	if not is_instance_valid(node.mesh) or node.mesh.get_surface_count() == 0:
 		return
 
 	var source_mesh: Mesh = node.mesh
-	var new_mesh := ArrayMesh.new()
-	var rebuilt := false
+	var surfaces: Array[Array] = []
+	var changed := false
 
 	for surface_idx in range(source_mesh.get_surface_count()):
 		var arrays = source_mesh.surface_get_arrays(surface_idx)
 		var colors = arrays[Mesh.ARRAY_COLOR]
-		if colors != null and colors.size() > 0:
-			var color_array := PackedColorArray()
-			for color in colors:
-				if color is Color:
-					color_array.push_back(color)
-				else:
-					if not (color is Array or color is PackedFloat32Array or color is PackedFloat64Array):
-						continue
-					if color.size() < 3:
-						continue
-					var alpha := 1.0
-					if color.size() > 3:
-						alpha = color[3]
-					color_array.push_back(Color(color[0], color[1], color[2], alpha))
-			arrays[Mesh.ARRAY_COLOR] = color_array
-			rebuilt = true
-
-		arrays = NexusMeshSanitize.sanitize_surface_arrays(
+		if colors != null and not colors is PackedColorArray:
+			arrays[Mesh.ARRAY_COLOR] = _to_color_array(colors)
+			changed = true
+		var sanitized := NexusMeshSanitize.sanitize_surface_arrays(
 			arrays,
 			source_mesh.surface_get_primitive_type(surface_idx),
 		)
-		new_mesh.add_surface_from_arrays(
-			source_mesh.surface_get_primitive_type(surface_idx),
-			arrays,
-		)
-		new_mesh.surface_set_material(surface_idx, source_mesh.surface_get_material(surface_idx))
+		if not is_same(sanitized, arrays):
+			changed = true
+		surfaces.append(sanitized)
 
-	if rebuilt:
-		node.mesh = new_mesh
-		print_verbose(" -> Rebuilt mesh vertex colors for shader COLOR on '%s'." % node.name)
+	if not changed:
+		return
+	node.mesh = _rebuild_mesh(source_mesh, surfaces)
+	print_verbose(" -> Rebuilt mesh vertex colors for shader COLOR on '%s'." % node.name)
+
+func _to_color_array(colors: Variant) -> PackedColorArray:
+	var color_array := PackedColorArray()
+	for color in colors:
+		if color is Color:
+			color_array.push_back(color)
+			continue
+		if not (color is Array or color is PackedFloat32Array or color is PackedFloat64Array):
+			continue
+		if color.size() < 3:
+			continue
+		var alpha := 1.0
+		if color.size() > 3:
+			alpha = color[3]
+		color_array.push_back(Color(color[0], color[1], color[2], alpha))
+	return color_array
+
+func _rebuild_mesh(source: Mesh, surfaces: Array[Array]) -> ArrayMesh:
+	var mesh := ArrayMesh.new()
+	var source_array_mesh := source as ArrayMesh
+	if source_array_mesh != null and source_array_mesh.get_blend_shape_count() > 0:
+		push_warning("Nexus Material: '%s' lost its blend shapes while its vertex colors were rebuilt." % source.resource_name)
+
+	for surface_idx in range(surfaces.size()):
+		mesh.add_surface_from_arrays(
+			source.surface_get_primitive_type(surface_idx),
+			surfaces[surface_idx],
+			[],
+			{},
+			_surface_flags(source, surface_idx),
+		)
+		if source_array_mesh != null:
+			mesh.surface_set_name(surface_idx, source_array_mesh.surface_get_name(surface_idx))
+		mesh.surface_set_material(surface_idx, source.surface_get_material(surface_idx))
+	return mesh
+
+## The low bits only say which arrays exist; add_surface_from_arrays derives them again.
+func _surface_flags(mesh: Mesh, surface_idx: int) -> int:
+	return mesh.surface_get_format(surface_idx) & ~((1 << Mesh.ARRAY_FORMAT_CUSTOM_BASE) - 1)

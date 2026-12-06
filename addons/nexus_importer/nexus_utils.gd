@@ -3,12 +3,17 @@ class_name NexusUtils
 extends RefCounted
 
 ## Central utility functions for the Nexus Importer.
-## Avoids duplicated metadata logic across plugin, import_post_processor and scene_post_processor.
 
 const NEXUS_ASSET_META_KEY = "NEXUS_ASSET_METADATA"
+const FALLBACK_NODE_NAME = "Resonance"
+const NODE_NAME_INVALID_CHARS: Array[String] = ["@", ".", ":", "/", "\"", "%"]
 
 static var _gltf_json_cache: Dictionary = {}
 static var _warned_backslash_index_path: bool = false
+static var _reported_broken_indices: Dictionary = {}
+
+## Test hook: replaces DirAccess.rename_absolute(from, to) in index writes when valid.
+static var index_rename: Callable
 
 ## Magic and chunk type for binary glTF (.glb), little-endian.
 const _GLB_MAGIC = 0x46546C67
@@ -167,20 +172,36 @@ static func get_gltf_json_text(path: String) -> String:
 		var cached: Dictionary = _gltf_json_cache[cache_key]
 		if int(cached.get("mtime", -1)) == mtime:
 			return str(cached.get("text", ""))
-	var ext := path.get_extension().to_lower()
-	if ext == "glb":
-		var file := FileAccess.open(path, FileAccess.READ)
-		if not file:
-			return ""
-		var text := extract_json_text_from_glb_file(file)
-		file.close()
-		if not cache_key.is_empty():
-			_gltf_json_cache[cache_key] = {"mtime": mtime, "text": text}
-		return text
-
-	var text := read_utf8_text(path)
-	if not cache_key.is_empty():
+	# The modification time has whole seconds: a read within that second may miss a later write.
+	var read_in_mtime_second := Time.get_unix_time_from_system() < mtime + 1
+	var text := _read_gltf_json_text(path)
+	if not cache_key.is_empty() and not text.is_empty() and not read_in_mtime_second:
 		_gltf_json_cache[cache_key] = {"mtime": mtime, "text": text}
+	return text
+
+
+## Parsed glTF JSON, or an empty Dictionary when the file is missing, unreadable or not a JSON object.
+static func get_gltf_json(path: String) -> Dictionary:
+	var text := get_gltf_json_text(path)
+	if text.is_empty():
+		return {}
+	var json := JSON.new()
+	if json.parse(text) != OK:
+		return {}
+	var data = json.get_data()
+	if not data is Dictionary:
+		return {}
+	return data
+
+
+static func _read_gltf_json_text(path: String) -> String:
+	if path.get_extension().to_lower() != "glb":
+		return read_utf8_text(path)
+	var file := FileAccess.open(path, FileAccess.READ)
+	if not file:
+		return ""
+	var text := extract_json_text_from_glb_file(file)
+	file.close()
 	return text
 
 
@@ -192,11 +213,16 @@ static func invalidate_gltf_json_cache(path: String = "") -> void:
 	if not key.is_empty():
 		_gltf_json_cache.erase(key)
 
-## Ensures path has res:// prefix for Godot resource loading.
 static func ensure_res_path(path: String) -> String:
 	if path.begins_with("res://"):
 		return path
 	return "res://" + path
+
+## Saving gives every resource without a scene id a random one. A resource built anew on each
+## import keeps the bytes of its file only with an id derived from stable data.
+static func set_stable_scene_id(resource: Resource, key: String) -> void:
+	resource.resource_scene_unique_id = "%s_%x" % [resource.get_class(), hash(key)]
+
 
 ## Safe single path segment for export filenames (parity with Blender sanitize_path_segment).
 ## Preserves inner dots so Blender-unique names stay distinct on disk.
@@ -214,14 +240,16 @@ static func sanitize_path_segment(name: String) -> String:
 	return cleaned
 
 
-## Sanitizes a node name for Godot (removes @ . : / " % and ensures it does not start with a digit).
+## Replaces characters Godot rejects in node names with "_" and prefixes names that start with a digit.
 static func sanitize_node_name(name: String) -> String:
 	if name.is_empty():
-		return "Resonance"
-	var s = name.replace("@", "_").replace(".", "_").replace(":", "_").replace("/", "_").replace("\"", "_").replace("%", "_")
-	if s.length() > 0 and s[0] >= "0" and s[0] <= "9":
+		return FALLBACK_NODE_NAME
+	var s := name
+	for ch in NODE_NAME_INVALID_CHARS:
+		s = s.replace(ch, "_")
+	if s[0] >= "0" and s[0] <= "9":
 		s = "n_" + s
-	return s if not s.is_empty() else "Resonance"
+	return s
 
 ## Returns a name unique among direct children of parent (Godot-safe base).
 ## `exclude` (optional) is a child still present in parent that the caller is
@@ -253,7 +281,8 @@ static func _sibling_name_taken(parent: Node, child_name: String, exclude: Node 
 	return false
 
 ## Loads a JSON index file and filters non-object entries (parity with Blender _sanitize_index_entries).
-## Returns {"ok": bool, "entries": Dictionary, "error": String}.
+## Returns {"ok": bool, "entries": Dictionary, "error": String}. A broken file is reported here,
+## once per path until it loads again.
 static func try_load_index_json(path: String, label: String = "index") -> Dictionary:
 	if not FileAccess.file_exists(path):
 		return {
@@ -264,34 +293,33 @@ static func try_load_index_json(path: String, label: String = "index") -> Dictio
 
 	var text := read_utf8_text(path)
 	if text.is_empty() and _file_byte_size(path) > 0:
-		return {
-			"ok": false,
-			"entries": {},
-			"error": "Could not read %s as UTF-8." % label,
-		}
+		return _broken_index_result(path, "cannot be read as UTF-8")
 
 	var json := JSON.new()
-	var parse_err := json.parse(text)
-	if parse_err != OK:
-		return {
-			"ok": false,
-			"entries": {},
-			"error": "%s is not valid JSON." % label,
-		}
+	if json.parse(text) != OK:
+		return _broken_index_result(path, "is not valid JSON")
 
 	var data = json.get_data()
 	if not data is Dictionary:
-		return {
-			"ok": false,
-			"entries": {},
-			"error": "%s root must be an object." % label,
-		}
+		return _broken_index_result(path, "does not hold a JSON object")
 
+	_reported_broken_indices.erase(path)
 	return {
 		"ok": true,
 		"entries": _sanitize_index_entries(data, label),
 		"error": "",
 	}
+
+
+static func _broken_index_result(path: String, problem: String) -> Dictionary:
+	var message := "'%s' %s." % [path, problem]
+	if not _reported_broken_indices.has(path):
+		_reported_broken_indices[path] = true
+		push_error(
+			"Nexus: %s The importer treats it as empty and does not change it; fix it or re-export from Blender."
+			% message
+		)
+	return {"ok": false, "entries": {}, "error": message, "reported": true}
 
 
 ## Convenience wrapper around try_load_index_json; logs errors when report_errors is true.
@@ -301,7 +329,7 @@ static func load_index_json(
 	report_errors: bool = true
 ) -> Dictionary:
 	var result := try_load_index_json(path, label)
-	if report_errors and not result.ok and not result.error.is_empty():
+	if report_errors and not result.ok and not result.get("reported", false):
 		push_error("Nexus: %s" % result.error)
 	return result.entries
 
@@ -319,46 +347,45 @@ static func _sanitize_index_entries(data: Dictionary, label: String) -> Dictiona
 	return cleaned
 
 
-## Atomically writes a JSON index (temp file + replace). Returns false on failure.
+## Writes a JSON index through a temp file and a rename. Returns false and leaves the index on disk
+## untouched when the write fails or Blender holds the batch export lock.
 static func atomic_write_index_json(path: String, data: Dictionary, label: String = "index") -> bool:
+	if NexusBatchLock.is_active():
+		push_warning("Nexus: Not writing %s while Blender holds the batch export lock." % label)
+		return false
 	var temp_path := path + ".tmp"
+	var abs_path := ProjectSettings.globalize_path(path)
+	var abs_temp := ProjectSettings.globalize_path(temp_path)
 	var file := FileAccess.open(temp_path, FileAccess.WRITE)
 	if file == null:
 		push_error("Nexus: Could not open temp file for %s write." % label)
 		return false
-	file.store_string(JSON.stringify(data, "\t"))
+	var stored := file.store_string(JSON.stringify(data, "\t"))
 	file.close()
-
-	var abs_path := ProjectSettings.globalize_path(path)
-	var abs_temp := ProjectSettings.globalize_path(temp_path)
-
-	# Prefer rename without deleting first (atomic on POSIX; keeps the old file if rename fails).
-	var rename_err := DirAccess.rename_absolute(abs_temp, abs_path)
-	if rename_err != OK and FileAccess.file_exists(path):
-		var remove_err := DirAccess.remove_absolute(abs_path)
-		if remove_err != OK:
-			push_error("Nexus: Could not replace existing %s." % label)
-			DirAccess.remove_absolute(abs_temp)
-			return false
-		rename_err = DirAccess.rename_absolute(abs_temp, abs_path)
-
-	if rename_err != OK:
-		push_error("Nexus: Could not finalize %s write." % label)
-		if not FileAccess.file_exists(path) and FileAccess.file_exists(temp_path):
-			var copy_err := DirAccess.copy_absolute(abs_temp, abs_path)
-			if copy_err == OK:
-				DirAccess.remove_absolute(abs_temp)
-				return true
-			push_error(
-				"Nexus: %s replace failed after removing the existing file; "
-				% label
-				+ "new data kept at '%s' for manual recovery." % temp_path
-			)
-			return false
-		if FileAccess.file_exists(temp_path):
-			DirAccess.remove_absolute(abs_temp)
+	if not stored:
+		push_error("Nexus: Could not write temp file for %s." % label)
+		DirAccess.remove_absolute(abs_temp)
 		return false
-	return true
+
+	if _rename_absolute(abs_temp, abs_path) == OK:
+		return true
+	if FileAccess.file_exists(path):
+		push_error("Nexus: Could not replace %s; the existing file was kept." % label)
+		DirAccess.remove_absolute(abs_temp)
+		return false
+	# On Windows Godot's rename removes the target before it moves the file, so a failed rename
+	# can leave no index at all.
+	if DirAccess.copy_absolute(abs_temp, abs_path) == OK:
+		DirAccess.remove_absolute(abs_temp)
+		return true
+	push_error("Nexus: Could not write %s; the new data is kept at '%s'." % [label, temp_path])
+	return false
+
+
+static func _rename_absolute(from: String, to: String) -> Error:
+	if index_rename.is_valid():
+		return index_rename.call(from, to)
+	return DirAccess.rename_absolute(from, to)
 
 
 ## Validates a project-relative resource path (index entries or glTF metadata).
@@ -443,14 +470,8 @@ static func dict_bind_path(d: Dictionary, path: String) -> String:
 ## Reads NEXUS_ASSET_METADATA from a .gltf or .glb file.
 ## Checks extras, scenes[0].extras and asset.extras (in that order).
 static func get_nexus_metadata(asset_path: String) -> Dictionary:
-	var json_text := get_gltf_json_text(asset_path)
-	if json_text.is_empty():
-		return {}
-	var json = JSON.new()
-	if json.parse(json_text) != OK:
-		return {}
-	var gltf_data = json.get_data()
-	if not gltf_data is Dictionary:
+	var gltf_data := get_gltf_json(asset_path)
+	if gltf_data.is_empty():
 		return {}
 
 	var meta = _nexus_meta_from_extras_object(gltf_data)

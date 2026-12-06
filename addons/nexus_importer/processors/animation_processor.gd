@@ -1,5 +1,5 @@
 @tool
-extends Object
+extends RefCounted
 
 const NEXUS_ANIM_PLAYER_PATH = "AnimationPlayer"
 
@@ -100,6 +100,7 @@ func extract_and_save_animations(
 		stats
 	)
 
+	NexusUtils.set_stable_scene_id(new_lib, save_path)
 	var err = ResourceSaver.save(new_lib, save_path)
 	if err != OK:
 		push_error(
@@ -174,6 +175,7 @@ func _merge_animation_library(
 			add_marker_tracks(final_anim, marker_data[manifest_key])
 
 		NexusTransformSanitize.sanitize_animation_tracks(final_anim)
+		NexusUtils.set_stable_scene_id(final_anim, anim_name)
 		new_lib.add_animation(anim_name, final_anim)
 		stats.extracted += 1
 
@@ -201,22 +203,11 @@ func _remove_player(internal_player: AnimationPlayer) -> void:
 	internal_player.queue_free()
 
 
-func _find_first_skeleton(node: Node) -> Skeleton3D:
-	if node is Skeleton3D:
-		return node
-	for c in node.get_children():
-		var s: Skeleton3D = _find_first_skeleton(c)
-		if s:
-			return s
-	return null
-
-
 func _resolve_target_skeleton_gltf_path(
 	scene_meta: Dictionary, target_animlib_path: String, target_instance_name: String
 ) -> String:
-	# Prefer the explicit skeletal glTF path written by the Blender exporter; the
-	# .res no longer lives next to the skeletal glTF, so the same-dir lookup is only
-	# a fallback for older exports that lack target_asset_path.
+	# The .res lives outside the skeletal glTF folder, so the same-dir lookup below only
+	# serves exports that lack target_asset_path.
 	var raw_asset_path := str(scene_meta.get("target_asset_path", ""))
 	var asset_path := NexusUtils.validate_index_path(raw_asset_path)
 	if not raw_asset_path.is_empty() and asset_path.is_empty():
@@ -239,7 +230,7 @@ func _resolve_skeleton_node_path_from_gltf(gltf_path: String) -> String:
 	if packed == null:
 		return ""
 	var inst: Node = packed.instantiate()
-	var skel: Skeleton3D = _find_first_skeleton(inst)
+	var skel: Skeleton3D = NexusAnimPaths.find_first_skeleton(inst)
 	if skel == null:
 		inst.free()
 		return ""
@@ -253,7 +244,7 @@ func _load_skeleton_bone_aliases_from_gltf(gltf_path: String) -> Dictionary:
 	if packed == null:
 		return {}
 	var inst: Node = packed.instantiate()
-	var skel: Skeleton3D = _find_first_skeleton(inst)
+	var skel: Skeleton3D = NexusAnimPaths.find_first_skeleton(inst)
 	if skel == null:
 		inst.free()
 		return {}
@@ -314,6 +305,8 @@ func _find_anchor_node_name(node: Node) -> String:
 	if NexusSceneUtils.get_node_nexus_meta(node).get("nexus_is_anim_anchor", false):
 		return node.name
 	for child in node.get_children():
+		if not child.scene_file_path.is_empty():
+			continue
 		var found = _find_anchor_node_name(child)
 		if found != "":
 			return found
@@ -370,6 +363,7 @@ func _update_transform_tracks(
 	if not _source_has_transform_keys(source):
 		return
 
+	target.length = source.length
 	_remove_legacy_method_tracks(target)
 	for i in range(target.get_track_count() - 1, -1, -1):
 		var type = target.track_get_type(i)
@@ -397,6 +391,9 @@ func _update_transform_tracks(
 				)
 			)
 			target.track_set_interpolation_type(new_idx, source.track_get_interpolation_type(i))
+			target.track_set_interpolation_loop_wrap(new_idx, source.track_get_interpolation_loop_wrap(i))
+			target.track_set_imported(new_idx, source.track_is_imported(i))
+			target.track_set_enabled(new_idx, source.track_is_enabled(i))
 			for k in range(source.track_get_key_count(i)):
 				target.track_insert_key(
 					new_idx,

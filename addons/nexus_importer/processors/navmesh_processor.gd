@@ -1,5 +1,5 @@
 @tool
-extends Object
+extends RefCounted
 
 func process(scene_root: Node, scene_meta: Dictionary) -> void:
 	if scene_meta.get("root_type") != "NAVMESH":
@@ -21,13 +21,7 @@ func _configure_nav_mesh(scene_root: NavigationRegion3D, scene_meta: Dictionary)
 	nav_mesh.agent_radius = navmesh_settings.get("agent_radius", 0.5)
 	nav_mesh.geometry_parsed_geometry_type = NavigationMesh.PARSED_GEOMETRY_MESH_INSTANCES
 
-	var first_mesh = _find_first_mesh(scene_root)
-	if first_mesh and first_mesh.has_meta("has_nav_cost_data"):
-		scene_root.travel_cost = navmesh_settings.get("travel_cost", 1.0)
-		print_verbose(
-			" -> NavCost data found. Travel cost multiplier set to %f." % scene_root.travel_cost
-		)
-
+	scene_root.travel_cost = navmesh_settings.get("travel_cost", 1.0)
 	scene_root.navigation_mesh = nav_mesh
 	return nav_mesh
 
@@ -41,8 +35,11 @@ func _bake_nav_mesh(scene_root: NavigationRegion3D, nav_mesh: NavigationMesh) ->
 
 
 func _remove_source_meshes(scene_root: Node) -> void:
+	# The scene is packed right after post-import; a queued free would still be in the tree
+	# under --headless --import. The list is children-first, so no node is freed twice.
 	for mesh in _collect_mesh_instances(scene_root):
-		mesh.queue_free()
+		mesh.get_parent().remove_child(mesh)
+		mesh.free()
 
 
 func _parse_nodes_recursive(
@@ -57,16 +54,6 @@ func _parse_nodes_recursive(
 		source_data.add_mesh(node.mesh, current_transform)
 	for child in node.get_children():
 		_parse_nodes_recursive(child, current_transform, source_data)
-
-
-func _find_first_mesh(node: Node) -> MeshInstance3D:
-	if node is MeshInstance3D:
-		return node
-	for child in node.get_children():
-		var res = _find_first_mesh(child)
-		if res:
-			return res
-	return null
 
 
 func _collect_mesh_instances(node: Node) -> Array[MeshInstance3D]:

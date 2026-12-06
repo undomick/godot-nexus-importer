@@ -11,6 +11,35 @@ static func is_multimesh_manifest(gltf_path: String) -> bool:
 	return str(meta.get("export_type", "")) == "MULTIMESH_MANIFEST"
 
 
+static func manifest_paths_from_index() -> Array[String]:
+	var asset_index := NexusUtils.load_index_json(
+		NexusPaths.asset_index_path(),
+		"asset_index.json",
+		false,
+	)
+	if asset_index.is_empty():
+		return []
+
+	var by_canonical: Dictionary = {}
+	for asset_id in asset_index.keys():
+		var entry = asset_index[asset_id]
+		if not entry is Dictionary:
+			continue
+		var rel_path: String = entry.get("relative_path", "")
+		if rel_path.is_empty():
+			continue
+		var gltf_path := NexusUtils.validate_index_path(rel_path)
+		if gltf_path.is_empty() or not FileAccess.file_exists(gltf_path):
+			continue
+		if is_multimesh_manifest(gltf_path):
+			by_canonical[gltf_path] = true
+
+	var paths: Array[String] = []
+	for key in by_canonical.keys():
+		paths.append(key)
+	return paths
+
+
 static func collect_multimesh_manifest_source_asset_ids(gltf_path: String) -> Array[String]:
 	return NexusSceneUtils.collect_composition_dependency_asset_ids(gltf_path)
 
@@ -87,7 +116,7 @@ static func multimesh_import_ready(gltf_path: String) -> Dictionary:
 	if not FileAccess.file_exists(gltf_path):
 		result.reason = "glTF file missing"
 		return result
-	if NexusSceneUtils.nexus_import_config_needs_fix(gltf_path):
+	if NexusImportConfig.nexus_import_config_needs_fix(gltf_path):
 		result.reason = "Import config needs fix"
 		return result
 
@@ -149,7 +178,7 @@ static func multimesh_pipeline_stage(gltf_path: String) -> Dictionary:
 		result.stage = MULTIMESH_STAGE_SOURCES
 		result.reason = "glTF file missing"
 		return result
-	if NexusSceneUtils.nexus_import_config_needs_fix(gltf_path):
+	if NexusImportConfig.nexus_import_config_needs_fix(gltf_path):
 		result.stage = MULTIMESH_STAGE_MANIFEST
 		result.reason = "Import config needs fix"
 		return result
@@ -350,19 +379,9 @@ static func _probe_gltf_import_for_mmi(gltf_path: String) -> bool:
 	var inst: Node = _instantiate_packed_scene(gltf_path)
 	if inst == null:
 		return false
-	var found := _find_multimesh_instance_recursive(inst) != null
+	var found := NexusSceneUtils.find_first_node_of_type(inst, &"MultiMeshInstance3D") != null
 	inst.free()
 	return found
-
-
-static func _find_multimesh_instance_recursive(node: Node) -> MultiMeshInstance3D:
-	if node is MultiMeshInstance3D:
-		return node
-	for child in node.get_children():
-		var found := _find_multimesh_instance_recursive(child)
-		if found:
-			return found
-	return null
 
 
 static func manifest_scene_is_complete(root: Node, _scene_meta: Dictionary) -> bool:
@@ -370,7 +389,7 @@ static func manifest_scene_is_complete(root: Node, _scene_meta: Dictionary) -> b
 		return false
 	if str(root.name).begins_with("MULTIMESH_ERROR"):
 		return false
-	return _find_multimesh_instance_recursive(root) != null
+	return NexusSceneUtils.find_first_node_of_type(root, &"MultiMeshInstance3D") != null
 
 
 static func _source_scene_has_mesh_instances(source_scene_path: String) -> bool:
@@ -432,7 +451,7 @@ static func _material_has_nexus_id(mat: Material) -> bool:
 	var extras = mat.get_meta("extras")
 	if not extras is Dictionary:
 		return false
-	return not str(extras.get(NexusSceneUtils.NEXUS_MATERIAL_ID_KEY, "")).strip_edges().is_empty()
+	return not str(extras.get(NexusGltfExtras.NEXUS_MATERIAL_ID_KEY, "")).strip_edges().is_empty()
 
 
 static func _material_has_external_tres(mat: Material) -> bool:

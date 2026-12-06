@@ -1,5 +1,5 @@
 @tool
-extends Object
+extends RefCounted
 
 func set_collision_layers(node: Node, meta: Dictionary, stats: Dictionary) -> void:
 	if not node is CollisionObject3D:

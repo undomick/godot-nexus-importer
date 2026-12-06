@@ -31,6 +31,8 @@ var _pending_reimport_after_signal: Dictionary = {}
 var _pending_flush_ready: bool = false
 var _reimport_in_progress: bool = false
 var _batch_reimport_active: bool = false
+var _batch_reached_engine: bool = false
+var _import_window_depth: int = 0
 var _active_batch_paths: Dictionary = {}
 var _config_deferred_queue: Array[String] = []
 var _config_deferred_scheduled: bool = false
@@ -44,12 +46,12 @@ var _deferred_wrapper_paths: Array[String] = []
 var _deferred_composition_gltf_paths: Array[String] = []
 var _deferred_multimesh_paths: Array[String] = []
 var _composition_wave_active: bool = false
-var _multimesh_wave_active: bool = false
 var _composition_wave_wait_log_frames: int = 0
 var _mass_import_wrapper_flushed: Dictionary = {}
 var _config_stabilized_paths: Dictionary = {}
 var _config_pending_reimport_paths: Dictionary = {}
 var _recently_reimported_ms: Dictionary = {}
+var _coverage_retry_pending: bool = false
 
 var _inherited_scenes: NexusInheritedSceneQueue
 var _config_fixer: NexusImportConfigFixer
@@ -121,14 +123,16 @@ func is_config_fix_needed(gltf_path: String) -> bool:
 	return _should_defer_config_fix(gltf_path)
 
 func _should_defer_config_fix(gltf_path: String) -> bool:
+	if not NexusPaths.auto_import_enabled():
+		return false
 	var stab_key := NexusUtils.dict_find_path_key(_config_stabilized_paths, gltf_path)
 	if not stab_key.is_empty():
-		if NexusSceneUtils.nexus_import_config_needs_fix(gltf_path):
+		if NexusImportConfig.nexus_import_config_needs_fix(gltf_path):
 			# Stabilized sidecar drifted back to defaults; invalidate and re-fix.
 			_config_stabilized_paths.erase(stab_key)
 			return true
 		return false
-	return NexusSceneUtils.nexus_import_config_needs_fix(gltf_path)
+	return NexusImportConfig.nexus_import_config_needs_fix(gltf_path)
 
 func _mark_config_pending_reimport(gltf_path: String) -> void:
 	var key := NexusUtils.dict_bind_path(_config_pending_reimport_paths, gltf_path)
@@ -149,23 +153,26 @@ func is_blocking_scene_creation() -> bool:
 		return true
 	return false
 
-func prepare_editor_scenes_for_reimport(gltf_paths: Array) -> void:
-	if gltf_paths.is_empty():
+## Closing a tab inside resources_reimporting shifts the tab indices the engine recorded for the
+## reload, and Godot 4.7 crashes reloading a raw glTF tab, so these close before the import starts.
+func _close_raw_gltf_tabs_before_import(gltf_paths: Array) -> void:
+	if _plugin.is_wrapper_builder_busy():
 		return
-	if _plugin == null or not is_instance_valid(_plugin):
-		return
-	var ei = _plugin.get_editor_interface()
-	if ei == null:
-		return
-	# Sync tab close during active reimport/inherited build crashes Godot (esp. Multimesh).
-	if is_reimport_active():
-		return
-	if _plugin.has_method("is_wrapper_builder_busy") and _plugin.is_wrapper_builder_busy():
-		return
-	NexusEditorSceneGuard.close_open_scenes_for_reimport(ei, gltf_paths)
+	await NexusEditorSceneGuard.close_open_scenes_for_reimport_async(
+		_plugin.get_editor_interface(), gltf_paths, _plugin.get_tree()
+	)
 
 func has_pending_paths() -> bool:
 	return not _texture_paths.is_empty() or not _non_texture_paths.is_empty()
+
+func is_gltf_queued(gltf_path: String) -> bool:
+	return (
+		gltf_path in _non_texture_paths
+		or gltf_path in _deferred_config_paths
+		or gltf_path in _deferred_composition_gltf_paths
+		or gltf_path in _deferred_multimesh_paths
+		or _active_batch_paths.has(gltf_path)
+	)
 
 func has_pending_reimport_work() -> bool:
 	return has_pending_paths() or has_deferred_composition_paths() or has_deferred_multimesh_paths()
@@ -178,9 +185,6 @@ func has_deferred_multimesh_paths() -> bool:
 
 func is_composition_wave_active() -> bool:
 	return _composition_wave_active
-
-func is_multimesh_wave_active() -> bool:
-	return _multimesh_wave_active
 
 func try_queue_composition_wave() -> bool:
 	if _deferred_composition_gltf_paths.is_empty():
@@ -248,7 +252,6 @@ func try_queue_multimesh_wave() -> bool:
 
 	NexusImportContext.set_mass_import_active(false)
 	NexusImportContext.set_multimesh_wave_active(true)
-	_multimesh_wave_active = true
 	for path in ready_paths:
 		_erase_deferred_multimesh_path(path)
 		if path not in _non_texture_paths:
@@ -350,13 +353,11 @@ func _queue_blocking_composition_dependencies() -> bool:
 			return false
 		if _reimport_phase == PHASE_IDLE:
 			_reimport_phase = PHASE_GLTF
-		_reimport_pending = true
 		return true
 
 	_sort_gltf_queue()
 	if _reimport_phase == PHASE_IDLE:
 		_reimport_phase = PHASE_GLTF
-	_reimport_pending = true
 	var names: PackedStringArray = []
 	for dep_path in blocking:
 		names.append(dep_path.get_file())
@@ -411,14 +412,12 @@ func tick_phased_reimport() -> bool:
 		match _reimport_phase:
 			PHASE_TEXTURES:
 				if not _texture_paths.is_empty():
-					_reimport_safe_async_batch(_texture_paths.duplicate())
-					_texture_paths.clear()
+					_start_batch_from_queue(_texture_paths)
 				else:
 					_advance_reimport_phase()
 			PHASE_GLTF:
 				if not _non_texture_paths.is_empty():
-					_reimport_safe_async_batch(_non_texture_paths.duplicate())
-					_non_texture_paths.clear()
+					_start_gltf_batch_from_queue()
 				else:
 					_reimport_phase = PHASE_IDLE
 					_reimport_pending = false
@@ -440,6 +439,23 @@ func tick_phased_reimport() -> bool:
 
 func on_resources_reimporting(_resources: PackedStringArray) -> void:
 	_reimport_in_progress = true
+
+## True from resources_reimporting to resources_reimported of any import, the editor's own included.
+func is_inside_import_window() -> bool:
+	return _import_window_depth > 0
+
+## Returns whether the import starts inside another one.
+func enter_import_window() -> bool:
+	var nested := is_inside_import_window()
+	_import_window_depth += 1
+	if _batch_reimport_active:
+		_batch_reached_engine = true
+	return nested
+
+## Returns whether an outer import is still running.
+func leave_import_window() -> bool:
+	_import_window_depth = maxi(_import_window_depth - 1, 0)
+	return is_inside_import_window()
 
 func finish_reimport_signal() -> void:
 	_batch_reimport_active = false
@@ -499,19 +515,8 @@ func queue_wrapper_fixup_for_paths(
 func queue_composition_inherited_scenes_from_index(wrapper_builder: NexusWrapperBuilder) -> int:
 	return _inherited_scenes.queue_composition_inherited_scenes_from_index(wrapper_builder)
 
-func queue_multimesh_inherited_scenes_from_paths(
-	wrapper_builder: NexusWrapperBuilder, gltf_paths: PackedStringArray
-) -> int:
-	return _inherited_scenes.queue_multimesh_inherited_scenes_from_paths(wrapper_builder, gltf_paths)
-
-func queue_multimesh_inherited_scenes_from_index(wrapper_builder: NexusWrapperBuilder) -> int:
-	return _inherited_scenes.queue_multimesh_inherited_scenes_from_index(wrapper_builder)
-
-func has_pending_inherited_scene_work(wrapper_builder: NexusWrapperBuilder) -> bool:
-	return _inherited_scenes.has_pending_inherited_scene_work(wrapper_builder)
-
 func has_pipeline_completion_blockers(wrapper_builder: NexusWrapperBuilder) -> bool:
-	if has_pending_inherited_scene_work(wrapper_builder):
+	if _inherited_scenes.has_pending_inherited_scene_work(wrapper_builder):
 		return true
 	if has_deferred_composition_paths() or has_deferred_multimesh_paths():
 		return true
@@ -563,6 +568,9 @@ func _deferred_multimesh_paths_ready_for_wave() -> bool:
 
 func fix_import_config_if_needed(gltf_path: String, do_write: bool = true) -> bool:
 	return _config_fixer.fix_import_config_if_needed(gltf_path, do_write)
+
+func prepare_sidecars_for_first_import() -> void:
+	_config_fixer.prepare_sidecars_for_first_import()
 
 func prime_nexus_import_configs() -> int:
 	return _config_fixer.prime_nexus_import_configs()
@@ -756,11 +764,10 @@ func _finish_batch_paths_from_signal(
 			_composition_wave_active = false
 			_request_composition_inherited_scene_queue()
 		elif (
-			_multimesh_wave_active
+			NexusImportContext.is_multimesh_wave_active()
 			and _non_texture_paths.is_empty()
 			and _deferred_multimesh_paths.is_empty()
 		):
-			_multimesh_wave_active = false
 			NexusImportContext.set_multimesh_wave_active(false)
 			if _plugin and _plugin.has_method("on_multimesh_wave_batch_finished") and wrapper_builder != null:
 				_plugin.on_multimesh_wave_batch_finished(resources, wrapper_builder)
@@ -777,7 +784,6 @@ func queue_multimesh_manifest_reimport(gltf_path: String) -> void:
 		return
 	NexusImportContext.set_mass_import_active(false)
 	NexusImportContext.set_multimesh_wave_active(true)
-	_multimesh_wave_active = true
 	var canonical := NexusUtils.to_res_gltf_path(gltf_path)
 	if canonical.is_empty():
 		canonical = gltf_path
@@ -786,7 +792,6 @@ func queue_multimesh_manifest_reimport(gltf_path: String) -> void:
 	_sort_gltf_queue()
 	if _reimport_phase == PHASE_IDLE:
 		_reimport_phase = PHASE_GLTF
-	_reimport_pending = true
 
 func queue_paths(paths: Array) -> void:
 	if NexusBatchLock.is_active():
@@ -863,8 +868,9 @@ func queue_phased_reimport_from_gltf_paths(texture_paths: Array, gltf_paths: Arr
 		return
 	NexusImportContext.set_mass_import_active(true)
 	_mass_import_wrapper_flushed.clear()
+	var coverage_textures := _configure_coverage_textures()
 	var split := NexusSceneUtils.split_gltf_paths_for_phased_reimport(gltf_paths)
-	queue_phased_paths(texture_paths, split.get("wave1", []))
+	queue_phased_paths(texture_paths + coverage_textures, split.get("wave1", []))
 	var composition_added := seed_deferred_composition_paths(split.get("deferred_composition", []))
 	var multimesh_added := seed_deferred_multimesh_paths(split.get("deferred_multimesh", []))
 	if composition_added > 0:
@@ -877,6 +883,22 @@ func queue_phased_reimport_from_gltf_paths(texture_paths: Array, gltf_paths: Arr
 			"[color=cyan]Nexus Reimport:[/color] Deferred %d MultiMesh manifest(s) for second import wave."
 			% multimesh_added
 		)
+
+## Configures new coverage textures and queues them for reimport.
+## A call during an import or the batch lock is retried by tick_deferred_retries.
+func queue_coverage_texture_reimport() -> void:
+	if NexusBatchLock.is_active():
+		_coverage_retry_pending = true
+		return
+	var textures := _configure_coverage_textures()
+	if not textures.is_empty():
+		queue_phased_paths(textures, [])
+
+func _configure_coverage_textures() -> Array[String]:
+	_coverage_retry_pending = is_inside_import_window()
+	if _coverage_retry_pending:
+		return []
+	return NexusCoverageTextures.configure_new_textures()
 
 func queue_catchup_reimport(texture_paths: Array, gltf_paths: Array) -> void:
 	if NexusBatchLock.is_active():
@@ -917,7 +939,11 @@ func collect_stale_paths(candidates: Array[String], asset_index: Dictionary) -> 
 			stale_paths.append(canonical)
 			continue
 		# Missing or incomplete packed scene must recreate when the glTF itself is current.
-		if NexusSceneUtils.should_create_packed_scene(canonical):
+		# A composition with its own geometry never gets one.
+		if (
+			NexusSceneUtils.should_create_packed_scene(canonical)
+			and NexusSceneUtils.is_thin_composition_gltf(canonical)
+		):
 			var startup_tscn := NexusPaths.scene_path_for(
 				canonical, NexusSceneUtils.preferred_scene_style_for_gltf(canonical)
 			)
@@ -930,15 +956,19 @@ func collect_stale_paths(candidates: Array[String], asset_index: Dictionary) -> 
 	return stale_paths
 
 func collect_startup_stale_paths() -> Dictionary:
-	var asset_index := NexusUtils.load_index_json(
-		NexusPaths.asset_index_path(),
-		"asset_index.json",
-		false,
-	)
+	var asset_index := _load_asset_index()
 	if asset_index.is_empty():
 		return {"gltf_paths": []}
+	return {"gltf_paths": collect_stale_paths(_indexed_gltf_paths_on_disk(asset_index), asset_index)}
 
-	var candidates: Array[String] = []
+func indexed_gltf_paths_on_disk() -> Array[String]:
+	return _indexed_gltf_paths_on_disk(_load_asset_index())
+
+func _load_asset_index() -> Dictionary:
+	return NexusUtils.load_index_json(NexusPaths.asset_index_path(), "asset_index.json", false)
+
+func _indexed_gltf_paths_on_disk(asset_index: Dictionary) -> Array[String]:
+	var paths: Array[String] = []
 	for asset_id in asset_index.keys():
 		var entry = asset_index[asset_id]
 		if not entry is Dictionary:
@@ -949,14 +979,15 @@ func collect_startup_stale_paths() -> Dictionary:
 		var gltf_path := NexusUtils.validate_index_path(rel_path)
 		if gltf_path.is_empty() or not FileAccess.file_exists(gltf_path):
 			continue
-		candidates.append(gltf_path)
-
-	return {"gltf_paths": collect_stale_paths(candidates, asset_index)}
+		paths.append(gltf_path)
+	return paths
 
 func queue_indexed_dependents_for_changed(
 	changed_gltf_paths: Array, wrapper_builder: NexusWrapperBuilder = null
 ) -> int:
-	var dependents := NexusSceneUtils.find_indexed_dependents_for_changed_gltfs(changed_gltf_paths)
+	var dependents := _dependents_not_queued(
+		NexusSceneUtils.find_indexed_dependents_for_changed_gltfs(changed_gltf_paths)
+	)
 	if dependents.is_empty():
 		return 0
 	if wrapper_builder != null:
@@ -1008,6 +1039,14 @@ func queue_indexed_dependents_for_changed(
 			% added
 		)
 	return added
+
+## A dependent still in the glTF queue imports in a later batch of this pass, after the asset.
+func _dependents_not_queued(dependents: Array[String]) -> Array[String]:
+	var result: Array[String] = []
+	for path in dependents:
+		if path not in _non_texture_paths:
+			result.append(path)
+	return result
 
 func apply_stale_catchup(
 	stale: Dictionary, _wrapper_builder: NexusWrapperBuilder, use_mass_import: bool = false
@@ -1117,6 +1156,8 @@ func tick_deferred_retries() -> void:
 		apply_deferred_config_writes()
 	if _flush_pending_retry_pending and not _flush_pending_scheduled:
 		flush_pending_reimport_queue([])
+	if _coverage_retry_pending:
+		queue_coverage_texture_reimport()
 
 
 func apply_deferred_config_writes() -> void:
@@ -1193,36 +1234,27 @@ func _reimport_safe_async_batch(paths: Array) -> void:
 		NexusBatchLock.defer_paths(paths)
 		_reimport_pending = false
 		return
-	if _reimport_in_progress or _batch_reimport_active:
+	if _reimport_in_progress or _batch_reimport_active or is_inside_import_window():
 		queue_paths(paths)
 		_reimport_pending = false
 		return
 	var fs = _plugin.get_editor_interface().get_resource_filesystem()
-	# Sole call site for EditorFileSystem.reimport_files - never nest from plugin.gd.
 	var settle_frames := 0
 	if fs != null and fs.is_scanning():
 		settle_frames = REIMPORT_DELAY_BUSY
-	for p in paths:
-		_active_batch_paths[p] = true
-	_batch_reimport_active = true
-	_reimport_in_progress = true
+	_mark_batch_active(paths)
 	for i in settle_frames:
 		await _plugin.get_tree().process_frame
-	if fs.is_scanning():
+	if fs.is_scanning() or is_inside_import_window():
 		queue_paths(paths)
-		_batch_reimport_active = false
-		_reimport_in_progress = false
-		_active_batch_paths.clear()
-		_reimport_pending = false
+		finish_reimport_signal()
 		return
 	if is_config_wave_pending() and not NexusImportContext.is_instance_pass_active():
 		for p in paths:
 			_route_path_to_queue(p)
-		_batch_reimport_active = false
-		_reimport_in_progress = false
-		_active_batch_paths.clear()
-		_reimport_pending = false
+		finish_reimport_signal()
 		return
+	await _close_raw_gltf_tabs_before_import(paths)
 	var path_set: Dictionary = {}
 	for p in paths:
 		path_set[p] = true
@@ -1232,12 +1264,59 @@ func _reimport_safe_async_batch(paths: Array) -> void:
 		if node.scene_file_path in path_set:
 			selection.remove_node(node)
 			nodes_to_reselect.append(node)
-	prepare_editor_scenes_for_reimport(paths)
-	fs.reimport_files(PackedStringArray(paths))
+	_dispatch_batch(fs, paths)
 	if not nodes_to_reselect.is_empty():
 		_plugin.call_deferred("_nexus_restore_selection", nodes_to_reselect)
+
+
+func _start_batch_from_queue(queue: Array[String]) -> void:
+	# Cleared before the call: a refused batch queues its paths again.
+	var paths := queue.duplicate()
+	queue.clear()
+	_reimport_safe_async_batch(paths)
+
+
+## Godot reorders the files of one reimport_files call, so a manifest or level could import before
+## the asset it is built from. One batch therefore holds the glTFs of one export priority.
+func _start_gltf_batch_from_queue() -> void:
+	var paths := NexusExportOrder.first_priority_paths(_non_texture_paths)
+	for path in paths:
+		_non_texture_paths.erase(path)
+	_reimport_safe_async_batch(paths)
+
+
+func _mark_batch_active(paths: Array) -> void:
+	for p in paths:
+		_active_batch_paths[p] = true
+	_batch_reimport_active = true
+	_reimport_in_progress = true
+
+
+# The engine refuses a nested reimport_files with an error print. Its progress dialog runs frames
+# before resources_reimporting, so only is_importing() sees that gap. A batch that never reached
+# resources_reimporting goes back into the queue and keeps its phase.
+func _dispatch_batch(fs, paths: Array) -> void:
+	_batch_reached_engine = false
+	if not _engine_importing(fs):
+		for released in NexusFirstImport.release_first_imports(paths):
+			_config_fixer.fix_import_config_if_needed(released)
+		fs.reimport_files(PackedStringArray(paths))
+	if _batch_reimport_active and not _batch_reached_engine:
+		queue_paths(paths)
+		finish_reimport_signal()
+		return
 	cooldown_remaining = _safety_frames_for_paths(paths)
 	_advance_reimport_phase()
+
+
+## Any import in flight, ours or the editor's own, including the frames its progress dialog runs.
+func import_running(fs) -> bool:
+	return is_reimport_active() or is_inside_import_window() or _engine_importing(fs)
+
+
+# Godot builds before 4.7 may not expose is_importing().
+func _engine_importing(fs) -> bool:
+	return fs.has_method("is_importing") and fs.is_importing()
 
 
 func _safety_frames_for_paths(paths: Array) -> int:

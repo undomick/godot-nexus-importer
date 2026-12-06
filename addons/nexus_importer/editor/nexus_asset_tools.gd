@@ -79,6 +79,10 @@ func reimport_from_index() -> void:
 			NexusSceneUtils.collect_files_with_extensions(dir_path, ["png", "jpg", "jpeg", "webp"])
 		)
 
+	# In Manual mode the reimport signal leaves the config alone, so this tool applies it.
+	for gltf_path in gltf_paths:
+		_reimport_manager.fix_import_config_if_needed(gltf_path, true)
+
 	var split := NexusSceneUtils.split_gltf_paths_for_phased_reimport(gltf_paths)
 	var wave1_paths: Array = split.get("wave1", [])
 	var deferred_paths: Array = split.get("deferred", [])

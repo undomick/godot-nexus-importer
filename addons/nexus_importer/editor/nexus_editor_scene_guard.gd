@@ -70,13 +70,10 @@ static func _tab_path_matches(path_a: String, path_b: String) -> bool:
 	return NexusUtils.path_identity_key(a) == NexusUtils.path_identity_key(b)
 
 
+# The engine names an imported scene after the source file plus the MD5 of its res:// path.
 static func _is_imported_gltf_sidecar_tab(tab_path: String, gltf_path: String) -> bool:
-	if tab_path.find(".godot/imported/") < 0:
-		return false
-	if tab_path.get_extension().to_lower() != "scn":
-		return false
-	var stem := gltf_path.get_file().get_basename()
-	return not stem.is_empty() and tab_path.find(stem) >= 0
+	var sidecar := "res://.godot/imported/%s-%s.scn" % [gltf_path.get_file(), gltf_path.md5_text()]
+	return tab_path == sidecar
 
 
 ## Classify an open editor tab for a glTF being reimported.
@@ -97,24 +94,18 @@ static func classify_open_scene_tab(open_tab_path: String, gltf_path: String) ->
 	if _tab_path_matches(tab, inherited):
 		return TAB_KIND_INHERITED
 
-	if not _open_tab_related_to_gltf(tab, gltf):
-		return TAB_KIND_UNRELATED
-
-	var ext := tab.get_extension().to_lower()
-	if ext == "gltf" or ext == "glb" or ext == "scn":
+	if _tab_path_matches(tab, gltf) or _is_imported_gltf_sidecar_tab(tab, gltf):
 		return TAB_KIND_INSTANCED
-	return TAB_KIND_AMBIGUOUS
+	if _open_tab_named_like_gltf(tab, gltf) and tab.get_extension().to_lower() == "tscn":
+		return TAB_KIND_AMBIGUOUS
+	return TAB_KIND_UNRELATED
 
 
-static func _open_tab_related_to_gltf(tab: String, gltf: String) -> bool:
-	if _tab_path_matches(tab, gltf):
-		return true
+static func _open_tab_named_like_gltf(tab: String, gltf: String) -> bool:
 	if NexusSceneUtils.gltf_identity_key(tab) == NexusSceneUtils.gltf_identity_key(gltf):
 		return true
 	var mapped := gltf_path_from_nexus_scene_path(tab)
-	if not mapped.is_empty() and _tab_path_matches(mapped, gltf):
-		return true
-	return _is_imported_gltf_sidecar_tab(tab, gltf)
+	return not mapped.is_empty() and _tab_path_matches(mapped, gltf)
 
 
 static func tabs_to_close_before_reimport(gltf_paths: Array, open_paths: Array) -> Dictionary:
@@ -278,14 +269,6 @@ static func _collect_tabs_to_close(
 	return plan.get("closing", [])
 
 
-static func _clear_edited_flag(editor_interface: EditorInterface) -> void:
-	if editor_interface == null:
-		return
-	var root = editor_interface.get_edited_scene_root()
-	if root != null and is_instance_valid(root):
-		editor_interface.set_object_edited(root, false)
-
-
 static func stabilize_editor_after_close(editor_interface: EditorInterface) -> void:
 	if editor_interface == null:
 		return
@@ -322,12 +305,75 @@ static func stabilize_editor_after_close(editor_interface: EditorInterface) -> v
 
 		var keeper := _find_keeper_scene_path(editor_interface, [])
 		if not keeper.is_empty():
-			_clear_edited_flag(editor_interface)
 			editor_interface.open_scene_from_path(keeper, false)
 			break
 		break
 	NexusEditorViewportGuard.pop_pause(editor_interface)
 	_busy = false
+
+
+## Godot 4.7 crashes when it reloads a raw glTF tab after a reimport. Closing that tab inside
+## resources_reimporting shifts the tab indices the engine just recorded instance changes under,
+## so it closes only while no other open scene uses a reimported glTF.
+static func close_raw_gltf_tabs_before_engine_reload(
+	editor_interface: EditorInterface, gltf_paths: Array
+) -> PackedStringArray:
+	if Engine.get_version_info().hex < 0x040700:
+		return PackedStringArray()
+	if editor_interface == null or gltf_paths.is_empty():
+		return PackedStringArray()
+	var raw_tabs := _collect_tabs_to_close(editor_interface, gltf_paths)
+	if raw_tabs.is_empty():
+		return PackedStringArray()
+	if open_scene_uses_gltf(editor_interface, gltf_paths, raw_tabs):
+		push_warning(
+			(
+				"Nexus: %s stays open during the reimport because another open scene uses it; "
+				+ "Godot 4.7 may crash reloading a raw glTF tab. Close the tab before reimporting."
+			)
+			% ", ".join(raw_tabs)
+		)
+		return PackedStringArray()
+	return close_open_scenes_for_reimport(editor_interface, gltf_paths).get("closed", PackedStringArray())
+
+
+static func open_scene_uses_gltf(
+	editor_interface: EditorInterface, gltf_paths: Array, raw_tabs: Array[String]
+) -> bool:
+	var keys: Dictionary = {}
+	for path in gltf_paths:
+		keys[NexusUtils.path_identity_key(str(path))] = true
+	var visited: Dictionary = {}
+	for root in editor_interface.get_open_scene_roots():
+		if root.scene_file_path in raw_tabs:
+			continue
+		if _node_uses_any(root, keys, visited):
+			return true
+	return false
+
+
+# Unsaved instances show in the node tree; inheritance and nested scenes only in the files.
+static func _node_uses_any(node: Node, keys: Dictionary, visited: Dictionary) -> bool:
+	if not node.scene_file_path.is_empty() and _file_uses_any(node.scene_file_path, keys, visited):
+		return true
+	for child in node.get_children():
+		if _node_uses_any(child, keys, visited):
+			return true
+	return false
+
+
+static func _file_uses_any(path: String, keys: Dictionary, visited: Dictionary) -> bool:
+	var key := NexusUtils.path_identity_key(path)
+	if keys.has(key):
+		return true
+	if visited.has(key):
+		return false
+	visited[key] = true
+	for dependency in ResourceLoader.get_dependencies(path):
+		var dependency_path := dependency.get_slice("::", dependency.get_slice_count("::") - 1)
+		if _file_uses_any(dependency_path, keys, visited):
+			return true
+	return false
 
 
 static func close_open_nexus_asset_tabs_if_any(editor_interface: EditorInterface) -> Dictionary:
@@ -417,14 +463,12 @@ static func _close_one_blocking_tab(
 	if edited_path != scene_path:
 		if not _scene_still_open(editor_interface, scene_path):
 			return {}
-		_clear_edited_flag(editor_interface)
 		editor_interface.open_scene_from_path(scene_path, false)
 		# Do not close in the same call - Godot 4.7+ stale edited_scene index crash.
 		return {"focused_path": scene_path}
 
 	if editor_interface.get_edited_scene_root() == null:
 		return {}
-	_clear_edited_flag(editor_interface)
 	var close_err := editor_interface.close_scene()
 	return {"closed_path": scene_path, "err": close_err}
 

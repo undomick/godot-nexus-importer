@@ -1,5 +1,5 @@
 @tool
-extends Object
+extends RefCounted
 
 const RootProcessor = preload("res://addons/nexus_importer/processors/root_processor.gd")
 
@@ -80,6 +80,9 @@ func _wrap_nested_group(scene: Node, boundary: Node, stats: Dictionary) -> void:
 		if not member is Node3D:
 			continue
 		_reparent_member_under_wrapper(scene, wrapper, member)
+
+	# If a member had the nested name, add_child gave the wrapper a generated one.
+	wrapper.name = nested_name
 
 	if wrapper_meta.get("root_type", "") == "VEHICLE":
 		wrapper = _root_processor.ensure_vehicle_body_root(wrapper, wrapper_meta)

@@ -3,6 +3,7 @@ extends RefCounted
 
 ## Queue and evaluate composition / MultiMesh inherited scene creation.
 
+const MAX_LOGGED_NAMES = 3
 
 var _composition_scene_log_fingerprint: String = ""
 
@@ -144,66 +145,37 @@ func _evaluate_composition_inherited_scene_candidates(
 
 func _log_composition_scene_queue_summary(evaluation: Dictionary) -> void:
 	var queued_count: int = evaluation.get("ready_to_queue", []).size()
-	var bloated: Array = evaluation.get("skipped_bloated", [])
-	var waiting_deps: Array = evaluation.get("waiting_on_deps", [])
-	var up_to_date: Array = evaluation.get("skipped_up_to_date", [])
-
-	if (
-		queued_count == 0
-		and bloated.is_empty()
-		and waiting_deps.is_empty()
-		and up_to_date.is_empty()
-	):
-		return
-
-	var has_actionable := queued_count > 0 or not bloated.is_empty() or not waiting_deps.is_empty()
-	if not has_actionable and not up_to_date.is_empty():
-		var fingerprint := ", ".join(up_to_date)
-		if fingerprint == _composition_scene_log_fingerprint:
-			return
-		_composition_scene_log_fingerprint = fingerprint
-	elif has_actionable:
-		_composition_scene_log_fingerprint = ""
-
 	var parts: PackedStringArray = []
 	if queued_count > 0:
 		parts.append("queued %d" % queued_count)
-	if not bloated.is_empty():
-		parts.append("skipped_bloated: [%s]" % ", ".join(bloated))
-	if not waiting_deps.is_empty():
-		parts.append("skipped_deps: [%s]" % ", ".join(waiting_deps))
+	_append_name_summary(parts, "waiting on dependencies", evaluation.get("waiting_on_deps", []))
+	_append_name_summary(parts, "skipped as not thin", evaluation.get("skipped_bloated", []))
+	var up_to_date: Array = evaluation.get("skipped_up_to_date", [])
 	if not up_to_date.is_empty():
-		parts.append("skipped_up_to_date: [%s]" % ", ".join(up_to_date))
-	print_rich("[color=cyan]Nexus Reimport:[/color] Composition inherited scenes: %s." % ", ".join(parts))
+		parts.append("%d up to date" % up_to_date.size())
+	if parts.is_empty():
+		return
+
+	var message := ", ".join(parts)
+	if queued_count == 0 and message == _composition_scene_log_fingerprint:
+		return
+	_composition_scene_log_fingerprint = message
+	print_rich("[color=cyan]Nexus Reimport:[/color] Composition inherited scenes: %s." % message)
+
+func _append_name_summary(parts: PackedStringArray, label: String, names: Array) -> void:
+	if names.is_empty():
+		return
+	var shown: PackedStringArray = []
+	for entry in names.slice(0, MAX_LOGGED_NAMES):
+		shown.append(str(entry))
+	if names.size() > MAX_LOGGED_NAMES:
+		shown.append("+%d more" % (names.size() - MAX_LOGGED_NAMES))
+	parts.append("%d %s (%s)" % [names.size(), label, ", ".join(shown)])
 
 func _multimesh_paths_from_index() -> Array[String]:
-	var asset_index := NexusUtils.load_index_json(
-		NexusPaths.asset_index_path(),
-		"asset_index.json",
-		false,
+	return NexusSceneUtils.sort_gltf_paths_with_placeholder_defer(
+		NexusMultiMeshUtils.manifest_paths_from_index()
 	)
-	if asset_index.is_empty():
-		return []
-
-	var by_canonical: Dictionary = {}
-	for asset_id in asset_index.keys():
-		var entry = asset_index[asset_id]
-		if not entry is Dictionary:
-			continue
-		var rel_path: String = entry.get("relative_path", "")
-		if rel_path.is_empty():
-			continue
-		var gltf_path := NexusUtils.validate_index_path(rel_path)
-		if gltf_path.is_empty() or not FileAccess.file_exists(gltf_path):
-			continue
-		if not NexusMultiMeshUtils.is_multimesh_manifest(gltf_path):
-			continue
-		by_canonical[gltf_path] = true
-
-	var paths: Array[String] = []
-	for key in by_canonical.keys():
-		paths.append(key)
-	return NexusSceneUtils.sort_gltf_paths_with_placeholder_defer(paths)
 
 func _evaluate_multimesh_inherited_scene_candidates(
 	wrapper_builder: NexusWrapperBuilder,
@@ -256,25 +228,14 @@ func _evaluate_multimesh_inherited_scene_candidates(
 
 func _log_multimesh_scene_queue_summary(evaluation: Dictionary) -> void:
 	var queued_count: int = evaluation.get("ready_to_queue", []).size()
-	var waiting_sources: Array = evaluation.get("waiting_on_sources", [])
-	var waiting_import: Array = evaluation.get("waiting_on_import", [])
-	var up_to_date: Array = evaluation.get("skipped_up_to_date", [])
-
-	if (
-		queued_count == 0
-		and waiting_sources.is_empty()
-		and waiting_import.is_empty()
-		and up_to_date.is_empty()
-	):
-		return
-
 	var parts: PackedStringArray = []
 	if queued_count > 0:
 		parts.append("queued %d" % queued_count)
-	if not waiting_sources.is_empty():
-		parts.append("skipped_sources: [%s]" % ", ".join(waiting_sources))
-	if not waiting_import.is_empty():
-		parts.append("skipped_import: [%s]" % ", ".join(waiting_import))
+	_append_name_summary(parts, "waiting on sources", evaluation.get("waiting_on_sources", []))
+	_append_name_summary(parts, "waiting on import", evaluation.get("waiting_on_import", []))
+	var up_to_date: Array = evaluation.get("skipped_up_to_date", [])
 	if not up_to_date.is_empty():
-		parts.append("skipped_up_to_date: [%s]" % ", ".join(up_to_date))
+		parts.append("%d up to date" % up_to_date.size())
+	if parts.is_empty():
+		return
 	print_rich("[color=cyan]Nexus Reimport:[/color] MultiMesh inherited scenes: %s." % ", ".join(parts))

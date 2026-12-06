@@ -8,6 +8,7 @@ const NexusWrapperBuilderScript = preload("res://addons/nexus_importer/editor/ne
 const NexusAssetToolsScript = preload("res://addons/nexus_importer/editor/nexus_asset_tools.gd")
 const NexusInstanceFixupScript = preload("res://addons/nexus_importer/editor/nexus_instance_fixup.gd")
 const NexusBatchLockScript = preload("res://addons/nexus_importer/scripts/nexus_batch_lock.gd")
+const NexusCommandLineImportScript = preload("res://addons/nexus_importer/editor/nexus_command_line_import.gd")
 const NexusEditorSceneGuardScript = preload(
 	"res://addons/nexus_importer/editor/nexus_editor_scene_guard.gd"
 )
@@ -25,8 +26,13 @@ const MENU_ID_REIMPORT_ASSETS = 1
 const MENU_ID_ASSET_SANITIZATION = 2
 const MENU_ID_MATERIAL_SANITIZATION = 3
 const INSTANCE_PASS_COOLDOWN_FRAMES := 2
+const BATCH_LOCK_REPORT_MSEC := 5000
+const MAX_FIRST_IMPORT_RESCANS := 2
+# Idle frames before the editor 3D viewports render again; the waves leave short idle gaps.
+const VIEWPORT_RESUME_IDLE_FRAMES := 30
+const FOCUSED_SLEEP_SETTING := "low_processor_mode_sleep_usec"
+const UNFOCUSED_SLEEP_SETTING := "unfocused_low_processor_mode_sleep_usec"
 
-var scene_post_processor = preload("res://addons/nexus_importer/scene_post_processor.gd").new()
 var _tool_submenu: PopupMenu
 var _fs_context_plugin: RefCounted
 var _reimport_manager: NexusReimportManager
@@ -35,6 +41,9 @@ var _asset_tools: NexusAssetTools
 var _instance_fixup: NexusInstanceFixup
 var _multimesh_orchestrator: MultiMeshImportOrchestrator
 var _scan_needed: bool = false
+var _missed_export_check_pending: bool = false
+var _first_import_check_pending: bool = false
+var _first_import_rescans: int = 0
 var _batch_lock_was_active: bool = false
 var _instance_pass_running: bool = false
 var _editor_bootstrap_done: bool = false
@@ -45,14 +54,22 @@ var _multimesh_scene_queue_pending: bool = false
 var _startup_catchup_done: bool = false
 var _multimesh_scan_cooldown_frames: int = 0
 var _batch_lock_scene_guard_applied: bool = false
+var _batch_lock_since_msec: int = -1
+var _pipeline_viewport_paused: bool = false
+var _sleep_usec_before_pipeline: int = 0
+var _focus_before_pipeline: bool = false
+var _viewport_idle_frames: int = 0
+var _batch_lock_reported: bool = false
+var _command_line_import: NexusCommandLineImportScript
 var _fs_comp_resolution_reimport_active: bool = false
 var _material_convert_busy: bool = false
 var _material_index_mtime: int = -2
 
 
 func _enter_tree():
-	add_scene_post_import_plugin(scene_post_processor)
 	var fs = get_editor_interface().get_resource_filesystem()
+	# Enabled in a running editor, the first scan is already over and no scan may follow.
+	_saw_fs_scanning = not fs.is_scanning()
 	if not fs.resources_reimported.is_connected(_on_resources_reimported):
 		fs.resources_reimported.connect(_on_resources_reimported)
 	if not fs.resources_reimporting.is_connected(_on_resources_reimporting):
@@ -61,7 +78,10 @@ func _enter_tree():
 		fs.filesystem_changed.connect(_on_filesystem_changed)
 
 	_reimport_manager = NexusReimportManagerScript.new(self)
+	_reimport_manager.prepare_sidecars_for_first_import()
 	_wrapper_builder = NexusWrapperBuilderScript.new(self)
+	if NexusCommandLineImportScript.requested():
+		_command_line_import = NexusCommandLineImportScript.new(self)
 	_multimesh_orchestrator = MultiMeshImportOrchestratorScript.new(self)
 	_asset_tools = NexusAssetToolsScript.new(_reimport_manager)
 	_instance_fixup = NexusInstanceFixupScript.new()
@@ -77,15 +97,23 @@ func _enter_tree():
 	if _fs_context_plugin.has_method("set_nexus_plugin"):
 		_fs_context_plugin.set_nexus_plugin(self)
 	add_context_menu_plugin(EditorContextMenuPlugin.CONTEXT_SLOT_FILESYSTEM, _fs_context_plugin)
-	print_rich("[color=green]Nexus Importer: Ready.[/color]")
+	print_rich("[color=green]Nexus Importer %s: Ready.[/color]" % _plugin_version())
+
+
+func _plugin_version() -> String:
+	var cfg := ConfigFile.new()
+	if cfg.load(get_script().resource_path.get_base_dir().path_join("plugin.cfg")) != OK:
+		return "?"
+	return str(cfg.get_value("plugin", "version", "?"))
 
 
 func _exit_tree():
 	set_process(false)
+	_set_pipeline_viewport_paused(false)
+	NexusImportState.flush()
 	if _fs_context_plugin:
 		remove_context_menu_plugin(_fs_context_plugin)
 		_fs_context_plugin = null
-	remove_scene_post_import_plugin(scene_post_processor)
 	remove_tool_menu_item("Nexus Importer")
 	_tool_submenu = null
 
@@ -104,7 +132,14 @@ func _exit_tree():
 
 
 func _process(_delta):
+	# A reimport batch marks every file in one signal; this writes them once.
+	NexusImportState.flush()
 	if _reimport_manager == null or _wrapper_builder == null:
+		return
+	if _command_line_import != null:
+		_command_line_import.tick()
+	_update_pipeline_viewport_pause()
+	if _reimport_manager.is_inside_import_window():
 		return
 
 	var fs = get_editor_interface().get_resource_filesystem()
@@ -138,14 +173,23 @@ func _process(_delta):
 			if int(guard_result.get("remaining", 0)) <= 0:
 				_batch_lock_scene_guard_applied = true
 		_batch_lock_was_active = true
+		_report_long_batch_lock()
 		return
 	_batch_lock_scene_guard_applied = false
+	_batch_lock_since_msec = -1
+	_batch_lock_reported = false
 
 	if _batch_lock_was_active:
 		_batch_lock_was_active = false
-		_flush_batch_deferred_imports()
+		_missed_export_check_pending = true
+		_first_import_check_pending = true
+		_flush_batch_deferred_imports(false)
 	elif NexusBatchLockScript.has_deferred_paths():
-		_flush_batch_deferred_imports()
+		_flush_batch_deferred_imports(false)
+	elif _first_import_check_pending and _editor_knows_exported_files(fs):
+		_first_import_check_pending = false
+		_flush_batch_deferred_imports(true)
+	_request_full_scan_if_export_missed(fs)
 
 	if _reimport_manager.cooldown_remaining > 0:
 		_reimport_manager.cooldown_remaining -= 1
@@ -182,7 +226,9 @@ func _process(_delta):
 	if ticked:
 		return
 
-	if _scan_needed:
+	# A scan that ends inside an import makes the editor call reimport_files nested and drop what
+	# the scan found.
+	if _scan_needed and not _reimport_manager.import_running(fs):
 		_scan_needed = false
 		fs.scan()
 		return
@@ -195,11 +241,85 @@ func _process(_delta):
 	if not _reimport_manager.has_pending_paths():
 		_try_queue_composition_wave()
 		_try_queue_multimesh_wave()
-	_try_finalize_mass_import_when_idle()
+	if not _flush_deferred_mass_import_work_when_idle():
+		_try_finalize_mass_import_when_idle()
 	_try_start_deferred_instance_pass()
 	_try_queue_pending_multimesh_inherited_scenes()
 	_try_queue_pending_composition_inherited_scenes()
 	_try_report_import_pipeline_finished()
+
+
+# Godot 4.7 logs light culler errors and non-finite plane warnings when an editor 3D
+# viewport renders while scene tabs close or reload, so they stay paused for the whole run.
+# A plain editor scan does not count: a viewport paused at startup shows uninitialized memory.
+func _update_pipeline_viewport_pause() -> void:
+	var pipeline_running := (
+		NexusBatchLockScript.is_active()
+		or _reimport_manager.is_inside_import_window()
+		or _instance_pass_running
+		or NexusImportContextScript.is_mass_import_active()
+		or _reimport_manager.is_reimport_active()
+		or _reimport_manager.is_config_wave_pending()
+		or _reimport_manager.has_pending_paths()
+		or _wrapper_builder.is_busy()
+		or _wrapper_builder.has_pending()
+	)
+	if pipeline_running:
+		_viewport_idle_frames = 0
+		_set_pipeline_viewport_paused(true)
+		if NexusBatchLockScript.is_active():
+			_restore_frame_rate()
+		else:
+			_keep_focused_frame_rate()
+		return
+	_viewport_idle_frames += 1
+	if _viewport_idle_frames >= VIEWPORT_RESUME_IDLE_FRAMES:
+		_set_pipeline_viewport_paused(false)
+
+
+func _set_pipeline_viewport_paused(paused: bool) -> void:
+	if paused == _pipeline_viewport_paused:
+		return
+	_pipeline_viewport_paused = paused
+	if paused:
+		_sleep_usec_before_pipeline = OS.low_processor_usage_mode_sleep_usec
+		_focus_before_pipeline = _editor_has_focus()
+		NexusEditorViewportGuard.push_pause(get_editor_interface())
+	else:
+		NexusEditorViewportGuard.pop_pause(get_editor_interface())
+		_restore_frame_rate()
+
+
+# An unfocused or minimized editor sleeps about 100 ms per frame, and the scene builders wait for
+# frames. Godot sets the unfocused value again on every focus loss, so this runs every frame.
+# While Blender exports, the editor has nothing to do and keeps its normal frame rate.
+func _keep_focused_frame_rate() -> void:
+	var focused_sleep: int = _editor_setting(FOCUSED_SLEEP_SETTING)
+	if OS.low_processor_usage_mode_sleep_usec != focused_sleep:
+		OS.low_processor_usage_mode_sleep_usec = focused_sleep
+
+
+func _restore_frame_rate() -> void:
+	var focused := _editor_has_focus()
+	if focused == _focus_before_pipeline:
+		OS.low_processor_usage_mode_sleep_usec = _sleep_usec_before_pipeline
+	elif focused:
+		OS.low_processor_usage_mode_sleep_usec = _editor_setting(FOCUSED_SLEEP_SETTING)
+	else:
+		OS.low_processor_usage_mode_sleep_usec = _editor_setting(UNFOCUSED_SLEEP_SETTING)
+
+
+func _editor_has_focus() -> bool:
+	return get_editor_interface().get_base_control().get_window().has_focus()
+
+
+# Godot 4.7 moved the sleep settings from interface/editor/ to interface/editor/timers/.
+func _editor_setting(setting: String) -> int:
+	var settings := get_editor_interface().get_editor_settings()
+	for prefix in ["interface/editor/timers/", "interface/editor/"]:
+		if settings.has_setting(prefix + setting):
+			return int(settings.get_setting(prefix + setting))
+	return OS.low_processor_usage_mode_sleep_usec
 
 
 func _import_system_fully_idle() -> bool:
@@ -260,8 +380,6 @@ func _ensure_composition_dependencies_ready(level_paths: Array[String]) -> bool:
 
 
 func _try_start_deferred_instance_pass() -> void:
-	if not NexusImportContextScript.is_mass_import_active():
-		return
 	if _reimport_manager.has_deferred_mass_import_work():
 		return
 	if not _import_system_fully_idle():
@@ -395,15 +513,21 @@ func _try_report_import_pipeline_finished() -> void:
 		print_rich("[color=green]Nexus:[/color] Import finished.")
 
 
+func _flush_deferred_mass_import_work_when_idle() -> bool:
+	if not _import_system_fully_idle() or _reimport_manager.has_pending_paths():
+		return false
+	if not _reimport_manager.has_deferred_mass_import_work():
+		return false
+	_reimport_manager.flush_mass_import_post_processing(_wrapper_builder)
+	return true
+
+
 func _try_finalize_mass_import_when_idle() -> void:
 	if not NexusImportContextScript.is_mass_import_active():
 		return
 	if not _import_system_fully_idle():
 		return
 	if _reimport_manager.has_pending_paths():
-		return
-	if _reimport_manager.has_deferred_mass_import_work():
-		_reimport_manager.flush_mass_import_post_processing(_wrapper_builder)
 		return
 	if _reimport_manager.has_deferred_composition_paths():
 		_try_queue_composition_wave()
@@ -419,6 +543,7 @@ func _try_finalize_mass_import_when_idle() -> void:
 
 
 func _on_filesystem_changed() -> void:
+	_first_import_check_pending = true
 	_convert_exported_materials()
 
 
@@ -433,7 +558,8 @@ func _convert_exported_materials_if_index_changed() -> void:
 
 
 func _convert_exported_materials() -> void:
-	if _material_convert_busy:
+	# Leaves the index mtime unrecorded, so the conversion runs once the lock is gone.
+	if _material_convert_busy or NexusBatchLockScript.is_active():
 		return
 	var fs := get_editor_interface().get_resource_filesystem()
 	if fs.is_scanning():
@@ -442,6 +568,8 @@ func _convert_exported_materials() -> void:
 	var processor := MaterialProcessorScript.new()
 	processor.convert_exported_materials()
 	_material_convert_busy = false
+	if _reimport_manager != null:
+		_reimport_manager.queue_coverage_texture_reimport()
 	var index_path := NexusPaths.material_index_path()
 	if FileAccess.file_exists(index_path):
 		_material_index_mtime = FileAccess.get_modified_time(index_path)
@@ -452,9 +580,15 @@ func _convert_exported_materials() -> void:
 func _on_resources_reimporting(_resources: PackedStringArray):
 	if _reimport_manager == null:
 		return
+	# Godot reimports textures it detects as used in 3D inside a running import; that nested pair
+	# must not touch the outer batch.
+	if _reimport_manager.enter_import_window():
+		return
 	var gltf_paths := _collect_gltf_paths_from_resources(_resources)
-	if not gltf_paths.is_empty() and _editor_bootstrap_done:
-		_reimport_manager.prepare_editor_scenes_for_reimport(gltf_paths)
+	if not gltf_paths.is_empty() and _editor_bootstrap_done and not is_wrapper_builder_busy():
+		NexusEditorSceneGuardScript.close_raw_gltf_tabs_before_engine_reload(
+			get_editor_interface(), gltf_paths
+		)
 	if NexusImportContextScript.is_instance_pass_active():
 		return
 	if NexusImportContextScript.is_composition_resolution_reimport():
@@ -465,7 +599,6 @@ func _on_resources_reimporting(_resources: PackedStringArray):
 		return
 	if (
 		_reimport_manager.is_composition_wave_active()
-		or _reimport_manager.is_multimesh_wave_active()
 		or NexusImportContextScript.is_multimesh_wave_active()
 	):
 		# Mark in-progress for this reimport_files call only. Wave-hold flags
@@ -532,7 +665,10 @@ func _collect_gltf_paths_from_resources(resources: PackedStringArray) -> Array:
 
 
 func _on_resources_reimported(resources: PackedStringArray):
-	if _reimport_manager == null or _wrapper_builder == null:
+	if _reimport_manager == null:
+		return
+	var outer_import_running := _reimport_manager.leave_import_window()
+	if outer_import_running or _wrapper_builder == null:
 		return
 	var was_composition_resolution := _fs_comp_resolution_reimport_active
 	if _fs_comp_resolution_reimport_active:
@@ -578,23 +714,31 @@ func _nexus_flush_pending_reimport_queue(just_reimported: Array):
 	_reimport_manager.flush_pending_reimport_queue(just_reimported)
 
 
-func _nexus_restore_selection(nodes: Array[Node]):
+# Untyped: call_deferred cannot convert an untyped Array to Array[Node].
+func _nexus_restore_selection(nodes: Array):
 	var selection = get_editor_interface().get_selection()
 	for node in nodes:
 		if is_instance_valid(node) and node.is_inside_tree():
 			selection.add_node(node)
 
 
-func _flush_batch_deferred_imports() -> void:
+# A held-back glTF is released only once the editor has imported every texture of the export.
+func _editor_knows_exported_files(fs: EditorFileSystem) -> bool:
+	return not fs.is_scanning() and not _scan_needed and not _missed_export_check_pending
+
+
+func _flush_batch_deferred_imports(include_first_imports: bool) -> void:
 	if _reimport_manager == null:
 		return
 	if not _editor_bootstrap_done:
 		return
-	if not NexusBatchLockScript.has_deferred_paths():
-		return
 	var phased: Dictionary = NexusBatchLockScript.take_deferred_phased()
 	var textures: Array = phased.get("textures", [])
 	var gltfs: Array = phased.get("gltfs", [])
+	if include_first_imports:
+		_add_first_import_work(textures, gltfs)
+	else:
+		gltfs = gltfs.filter(func(path): return not NexusFirstImport.waits_for_first_import(path))
 	if textures.is_empty() and gltfs.is_empty():
 		return
 	print_rich(
@@ -605,6 +749,93 @@ func _flush_batch_deferred_imports() -> void:
 	_reimport_manager.queue_phased_reimport_from_gltf_paths(textures, gltfs)
 	request_composition_inherited_scene_queue()
 	request_multimesh_inherited_scene_queue()
+
+
+# Held-back glTFs join the ordered reimport together with every texture the editor has not imported
+# yet: imported before its textures, a glTF logs each of them as failed to load.
+func _add_first_import_work(textures: Array, gltfs: Array) -> void:
+	var held: Array[String] = []
+	var known_textures: Array[String] = []
+	var fs := get_editor_interface().get_resource_filesystem()
+	_collect_first_import_files(fs.get_filesystem(), held, known_textures)
+	var waiting: Array[String] = []
+	for gltf_path in held:
+		if gltf_path not in gltfs and not _reimport_manager.is_gltf_queued(gltf_path):
+			waiting.append(gltf_path)
+	if waiting.is_empty():
+		return
+	if not _material_textures_listed(fs):
+		_first_import_check_pending = true
+		return
+	_first_import_rescans = 0
+	for texture_path in known_textures:
+		if texture_path not in textures and NexusFirstImport.texture_import_pending(texture_path):
+			textures.append(texture_path)
+	gltfs.append_array(waiting)
+
+
+# Only textures in the editor's file list join the texture wave, and a file written in the same
+# second as its folder can stay out of that list until a full scan.
+func _material_textures_listed(fs: EditorFileSystem) -> bool:
+	for texture_path in NexusFirstImport.exported_material_texture_paths():
+		if not FileAccess.file_exists(texture_path):
+			continue
+		if not NexusFirstImport.texture_import_pending(texture_path):
+			continue
+		var dir := fs.get_filesystem_path(texture_path.get_base_dir())
+		if dir != null and dir.find_file_index(texture_path.get_file()) != -1:
+			continue
+		if _first_import_rescans >= MAX_FIRST_IMPORT_RESCANS:
+			push_warning(
+				"Nexus: '%s' is still missing from the editor's file list; importing the held glTFs anyway."
+				% texture_path
+			)
+			return true
+		_first_import_rescans += 1
+		print_rich(
+			"[color=cyan]Nexus:[/color] '%s' is missing from the editor's file list; rescanning the project."
+			% texture_path.get_file()
+		)
+		_scan_needed = true
+		return false
+	return true
+
+
+func _collect_first_import_files(
+	dir: EditorFileSystemDirectory, gltfs: Array[String], textures: Array[String]
+) -> void:
+	if dir == null:
+		return
+	for i in dir.get_file_count():
+		var path := dir.get_file_path(i)
+		if path.get_extension().to_lower() in NexusFirstImport.TEXTURE_EXTENSIONS:
+			textures.append(path)
+		elif (
+			NexusUtils.is_gltf_container_path(path)
+			and dir.get_file_type(i) != &"PackedScene"
+			and NexusFirstImport.waits_for_first_import(path)
+		):
+			gltfs.append(path)
+	for i in dir.get_subdir_count():
+		_collect_first_import_files(dir.get_subdir(i), gltfs, textures)
+
+
+# The editor's source rescan skips a folder whose mtime, in whole seconds, did not change, so a
+# file written in the same second as its folder can stay unknown. Only a full scan finds it.
+func _request_full_scan_if_export_missed(fs: EditorFileSystem) -> void:
+	if not _missed_export_check_pending or fs.is_scanning():
+		return
+	_missed_export_check_pending = false
+	for gltf_path in _reimport_manager.indexed_gltf_paths_on_disk():
+		var dir := fs.get_filesystem_path(gltf_path.get_base_dir())
+		if dir != null and dir.find_file_index(gltf_path.get_file()) != -1:
+			continue
+		print_rich(
+			"[color=cyan]Nexus:[/color] '%s' is missing from the editor's file list; rescanning the project."
+			% gltf_path.get_file()
+		)
+		_scan_needed = true
+		return
 
 
 func _queue_post_instance_pass_fixup() -> void:
@@ -652,7 +883,7 @@ func ensure_multimesh_gltf_cache_ready_async(gltf_path: String) -> bool:
 
 		if (
 			not _reimport_manager.was_recently_reimported(gltf_path)
-			and NexusSceneUtils.nexus_import_config_needs_fix(gltf_path)
+			and NexusImportConfig.nexus_import_config_needs_fix(gltf_path)
 		):
 			_reimport_manager.fix_import_config_if_needed(gltf_path, true)
 		await _reimport_gltf_and_wait(gltf_path)
@@ -705,9 +936,9 @@ func _wait_for_import_idle() -> void:
 		await get_tree().process_frame
 		if (
 			not _reimport_manager.is_reimport_active()
+			and not _reimport_manager.has_pending_paths()
 			and not fs.is_scanning()
 			and _reimport_manager.cooldown_remaining <= 0
-			and not _wrapper_builder.is_busy()
 		):
 			break
 		wait += 1
@@ -722,7 +953,7 @@ func ensure_nexus_gltf_imported_async(gltf_path: String) -> bool:
 			if _recent_reimport_allows_skip(gltf_path):
 				return ResourceLoader.exists(gltf_path)
 		var needs_reimport := NexusSceneUtils.gltf_needs_reimport(gltf_path)
-		if NexusSceneUtils.nexus_import_config_needs_fix(gltf_path):
+		if NexusImportConfig.nexus_import_config_needs_fix(gltf_path):
 			if _reimport_manager.fix_import_config_if_needed(gltf_path, true):
 				needs_reimport = true
 		if not needs_reimport:
@@ -762,7 +993,6 @@ func request_composition_instance_resolution_reimport(gltf_path: String) -> void
 	NexusImportContextScript.set_composition_resolution_reimport(true)
 	_fs_comp_resolution_reimport_active = true
 	NexusImportContextScript.set_mass_import_active(false)
-	_reimport_manager.prepare_editor_scenes_for_reimport([gltf_path])
 	_reimport_manager.queue_paths([gltf_path])
 	await _wait_for_import_idle()
 	# Safety: if the reimport signal never ran, do not leave resolution sticky.
@@ -774,7 +1004,6 @@ func request_composition_instance_resolution_reimport(gltf_path: String) -> void
 func _reimport_gltf_and_wait(gltf_path: String) -> void:
 	if _reimport_manager == null:
 		return
-	_reimport_manager.prepare_editor_scenes_for_reimport([gltf_path])
 	if NexusMultiMeshUtils.is_multimesh_manifest(gltf_path):
 		_reimport_manager.queue_multimesh_manifest_reimport(gltf_path)
 	else:
@@ -789,7 +1018,6 @@ func _reimport_multimesh_source_dependencies(manifest_gltf_path: String) -> void
 		return
 	if _reimport_manager == null:
 		return
-	_reimport_manager.prepare_editor_scenes_for_reimport(dep_gltfs)
 	_reimport_manager.queue_paths(dep_gltfs)
 	await _wait_for_import_idle()
 
@@ -827,9 +1055,10 @@ func _try_queue_pending_multimesh_inherited_scenes() -> void:
 		return
 	if _reimport_manager == null or _wrapper_builder == null:
 		return
-	if _reimport_manager.deferred_multimesh_wave_blocks_inherited_queue():
-		return
+	# The wave check parses every deferred manifest: keep it behind the cheap idle check.
 	if not _import_system_fully_idle():
+		return
+	if _reimport_manager.deferred_multimesh_wave_blocks_inherited_queue():
 		return
 	var queued := 0
 	if _multimesh_orchestrator != null:
@@ -852,11 +1081,11 @@ func _try_queue_pending_composition_inherited_scenes() -> void:
 		return
 	if _reimport_manager == null or _wrapper_builder == null:
 		return
+	if not _import_system_fully_idle():
+		return
 	if _reimport_manager.deferred_composition_wave_blocks_inherited_queue():
 		return
 	if _reimport_manager.deferred_multimesh_wave_blocks_inherited_queue():
-		return
-	if not _import_system_fully_idle():
 		return
 	var queued := _reimport_manager.queue_composition_inherited_scenes_from_index(_wrapper_builder)
 	_composition_scene_queue_pending = false
@@ -918,12 +1147,54 @@ func _try_startup_import_catchup() -> void:
 	_apply_stale_catchup("Startup")
 
 
+func _report_long_batch_lock() -> void:
+	var now := Time.get_ticks_msec()
+	if _batch_lock_since_msec < 0:
+		_batch_lock_since_msec = now
+	if _batch_lock_reported or now - _batch_lock_since_msec < BATCH_LOCK_REPORT_MSEC:
+		return
+	_batch_lock_reported = true
+	var message := "Importer waits for the Blender batch export to finish."
+	print_rich("[color=cyan]Nexus:[/color] %s" % message)
+	_show_nexus_notification("Nexus: " + message, EditorToaster.SEVERITY_INFO)
+
+
 func _show_nexus_notification(message: String, severity: int = 0) -> void:
 	if not get_editor_interface().has_method("get_editor_toaster"):
 		return
 	var toaster = get_editor_interface().get_editor_toaster()
 	if toaster and toaster.has_method("push_toast"):
 		toaster.push_toast(message, severity)
+
+
+## Names of the import work still open; empty once the editor finished every Nexus queue.
+func pipeline_busy_reasons() -> PackedStringArray:
+	var busy: PackedStringArray = []
+	if _reimport_manager == null or _wrapper_builder == null:
+		busy.append("plugin_not_ready")
+		return busy
+	var checks := {
+		"bootstrap_pending": not _editor_bootstrap_done,
+		"fs_scanning": get_editor_interface().get_resource_filesystem().is_scanning(),
+		"import_system_busy": not _import_system_fully_idle(),
+		"instance_pass_running": _instance_pass_running,
+		"composition_queue_pending": _composition_scene_queue_pending,
+		"multimesh_queue_pending": _multimesh_scene_queue_pending,
+		"scan_needed": _scan_needed,
+		"mass_import_active": NexusImportContextScript.is_mass_import_active(),
+		"pipeline_completion_pending": NexusImportContextScript.is_pipeline_completion_pending(),
+		"levels_needing_instance_pass": NexusImportContextScript.has_levels_needing_instance_pass(),
+		"batch_lock_active": NexusBatchLockScript.is_active(),
+		"batch_deferred_paths": NexusBatchLockScript.has_deferred_paths(),
+		"wrapper_pending": _wrapper_builder.has_pending(),
+		"wrapper_busy": _wrapper_builder.is_busy(),
+		"reimport_pending_paths": _reimport_manager.has_pending_paths(),
+		"reimport_active": _reimport_manager.is_reimport_active(),
+	}
+	for reason in checks:
+		if checks[reason]:
+			busy.append(reason)
+	return busy
 
 
 func is_wrapper_builder_busy() -> bool:

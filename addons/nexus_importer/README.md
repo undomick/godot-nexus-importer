@@ -2,6 +2,10 @@
 
 Godot addon for importing assets from the Nexus Blender Export Pipeline.
 
+**Supported Godot versions:** 4.5+.
+
+**Generated scenes belong to the Godot minor version that wrote them.** Wrapper and inherited `.tscn` files and the `.import` sidecars are written in that version's format, so a project shared across minor versions churns them; keep a team on one minor version. From 4.6 on a rebuilt scene changes on disk even when its content is the same, because Godot gives every node a random `unique_id`.
+
 ## Setup
 
 1. **Install**: Add as submodule (see main README) or copy from a release ZIP into `addons/nexus_importer`.
@@ -19,6 +23,16 @@ Godot addon for importing assets from the Nexus Blender Export Pipeline.
 - **Reimport Assets**: Menu action reimports from `asset_index.json` and also queues dependent composition glTFs (Combined/Level/MultiMesh manifest).
 - **Wrappers**: Nexus creates `.tscn` wrapper scenes for imported glTFs when needed (e.g. for scripts, animation libraries).
 - **Feedback**: A notification appears in the editor when Nexus processes imports (Godot 4.4+).
+
+## Command-line import (CI, build servers)
+
+`godot --headless --import` is not enough: it imports the glTF files, but the editor never runs the Nexus queues, so no wrapper or inherited scenes are written. Use this instead:
+
+```bash
+godot --headless --editor --path /path/to/project -- --nexus-import
+```
+
+It opens the editor without a window, waits until every Nexus queue is done and exits with code 0. The project then holds the same files as after opening it in the editor. It exits with code 1 and names what is still busy when the import takes longer than 30 minutes; `--nexus-import-timeout=<seconds>` after `--` changes that limit. A Blender batch export lock in the project keeps it waiting like the editor does.
 
 ## Project Settings
 
@@ -48,5 +62,8 @@ Export fails with a missing-include error if `shader_inc` is out of date relativ
 - **Imports look like plain glTF**: Ensure the glTF was exported from Blender with Nexus (Nexus Export sidebar). Check that Import Mode is Auto or run Reimport Assets manually.
 - **Placeholder not replaced**: Asset ID in Blender must match an entry in asset_index.json. Run Reimport Assets after exporting.
 - **Inherited scenes show white meshes or unique children instead of instances** (e.g. `sand_inherited.tscn`, `pack1_inherited.tscn`, `structure_inherited.tscn`): Delete stale `*_inherited.tscn` files and re-export from Blender (composition glTFs must be thin: instance nodes with `nexus_asset_id` only, no embedded mesh subtrees). Then run **Reimport Assets** in Godot. Inherited scenes must reference child scenes via `instance=ExtResource(...)`; if a composition `.gltf` or `.tscn` contains embedded `ArrayMesh` sub-resources under instance roots, re-export from Blender with the current Nexus addon.
+- **Editor hangs on "(Re)Importing Assets" right after `Texture detected as used in 3D`**: Godot's GPU texture compressor can deadlock when several textures are compressed at once (Godot engine issue, seen on 4.7). Set **Project Settings > Rendering > Textures > VRAM Compression > Compress With GPU** to off; textures are then compressed on the CPU.
+- **Undo history is gone after an export (Godot 4.5 and 4.6)**: On these versions the editor reloads the current scene for every reimported scene, which clears its undo history. Godot 4.7 only reloads scenes that are open. The plugin cannot change this; save your work before exporting from Blender.
+- **Godot 4.7 crashes when a glTF is reimported**: If the glTF is open as its own tab (opened with **Open Anyway**), Godot 4.7 crashes while reloading that tab after the reimport. The importer closes such a tab before the reimport, except while it builds a scene or when another open scene uses the glTF; then it leaves the tab open with a warning, and you should close it yourself before reimporting.
 - **Godot keeps reimporting / closing tabs after import**: Usually a Level/Combined inherited build aborted on unresolved placeholders (e.g. deleted wrappers still referenced by markers). Nexus now marks that glTF aborted and stops the loop. After fixing missing assets, re-export or run **Reimport Assets** to clear the abort and rebuild.
 - **MultiMesh manifest (`MULTIMESH_MANIFEST`)**: Import runs in three stages — (1) source glTFs/scenes ready in `asset_index.json`, (2) manifest glTF reimport builds `MultiMeshInstance3D` nodes in the import cache **and** writes `.multimesh*.res` sidecars, (3) inherited/wrapper scene saved via the editor. Stage 3 starts only when both cache and sidecars are complete; sidecars alone are not enough. Console success line: `Nexus MultiMesh: <name> -> N sources, N MMIs`, then `Nexus Inherited: Created '<name>_inherited.tscn'.`

@@ -1,5 +1,7 @@
 @tool
-extends Object
+extends RefCounted
+
+const MaterialProcessor = preload("res://addons/nexus_importer/processors/material_processor.gd")
 
 ## Manifest schema (v2): scene_meta.sources[] with source_asset_id, source_name, transforms, colors.
 ## Legacy v1: top-level source_asset_id + transforms (normalized to a single sources[] entry).
@@ -143,11 +145,12 @@ func _build_source_multimesh_tree(
 	if index_entry.is_empty():
 		return {"error": "Asset Index Missing"}
 
-	var source_scene_path := _resolve_source_scene_path(index_entry, source_asset_id)
+	var source_gltf_path := NexusUtils.validate_index_path(str(index_entry.get("relative_path", "")))
+	var source_scene_path := _resolve_source_scene_path(source_gltf_path, source_asset_id)
 	if source_scene_path.is_empty():
 		return {"error": "Source File Missing"}
 
-	var layer_result := _collect_lod_layers(source_scene_path)
+	var layer_result := _collect_lod_layers(source_scene_path, source_gltf_path)
 	var layers: Array = layer_result.get("layers", [])
 	if layers.is_empty():
 		var layer_error: String = str(layer_result.get("error", "No Mesh in Source"))
@@ -251,9 +254,7 @@ func _load_asset_index_entry(source_asset_id: String) -> Dictionary:
 		return {}
 	return entry
 
-func _resolve_source_scene_path(entry: Dictionary, source_asset_id: String) -> String:
-	var rel_path = entry.get("relative_path", "")
-	var base_gltf_path = NexusUtils.validate_index_path(rel_path)
+func _resolve_source_scene_path(base_gltf_path: String, source_asset_id: String) -> String:
 	if base_gltf_path.is_empty():
 		push_error("Nexus MultiMesh: Invalid path in index for Asset ID '%s'." % source_asset_id)
 		return ""
@@ -263,7 +264,7 @@ func _resolve_source_scene_path(entry: Dictionary, source_asset_id: String) -> S
 		push_error("Nexus MultiMesh: Source file not found for ID %s." % source_asset_id)
 	return resolved
 
-func _collect_lod_layers(source_scene_path: String) -> Dictionary:
+func _collect_lod_layers(source_scene_path: String, source_gltf_path: String = "") -> Dictionary:
 	if not ResourceLoader.exists(source_scene_path):
 		return {"layers": [], "error": "Source Load Failed"}
 
@@ -280,6 +281,7 @@ func _collect_lod_layers(source_scene_path: String) -> Dictionary:
 		temp_instance.free()
 		return {"layers": [], "error": "No Mesh in Source"}
 
+	_swap_placeholder_materials(temp_instance, mesh_nodes, source_gltf_path)
 	for mesh_node in mesh_nodes:
 		if mesh_node.mesh:
 			var clean_mesh := NexusMeshSanitize.sanitize_mesh(
@@ -324,6 +326,22 @@ func _collect_lod_layers(source_scene_path: String) -> Dictionary:
 	layers.sort_custom(_compare_lod_layers)
 	return {"layers": layers, "temp_instance": temp_instance}
 
+
+# A manifest can import before its source asset in the same batch; the source scene
+# then still holds the glTF placeholder materials.
+func _swap_placeholder_materials(
+	root: Node, mesh_nodes: Array[MeshInstance3D], source_gltf_path: String
+) -> void:
+	if source_gltf_path.is_empty():
+		return
+	if not NexusUtils.should_swap_nexus_materials(NexusUtils.get_nexus_metadata(source_gltf_path)):
+		return
+	NexusGltfExtras.inject_nexus_material_extras_from_gltf(root, source_gltf_path)
+	var material_processor := MaterialProcessor.new()
+	var stats := {"materials": 0}
+	for mesh_node in mesh_nodes:
+		material_processor.process(mesh_node, stats)
+	material_processor.flush_index_if_dirty()
 
 func _apply_active_materials_to_mesh(mi: MeshInstance3D, mesh: Mesh) -> void:
 	if mi == null or mesh == null:
@@ -376,12 +394,8 @@ func _build_multimesh_resource(
 	var res_path = gltf_path.get_base_dir().path_join(res_filename)
 	var has_colors = colors != null and colors.size() == transforms.size()
 
-	var multimesh_res := MultiMesh.new()
-	multimesh_res.transform_format = MultiMesh.TRANSFORM_3D
-	multimesh_res.use_custom_data = false
 	var clean_mesh := NexusMeshSanitize.sanitize_mesh(source_mesh, source_name)
-	multimesh_res.mesh = clean_mesh.duplicate() if clean_mesh else null
-	if multimesh_res.mesh == null:
+	if clean_mesh == null:
 		push_error("Nexus MultiMesh: Source mesh is missing for '%s'." % source_name)
 		return {}
 
@@ -399,17 +413,8 @@ func _build_multimesh_resource(
 		push_error("Nexus MultiMesh: No valid instance transforms for '%s'." % source_name)
 		return {}
 
-	multimesh_res.use_colors = has_colors
-	multimesh_res.instance_count = valid_transforms.size()
-	for i in range(valid_transforms.size()):
-		multimesh_res.set_instance_transform(i, valid_transforms[i])
-		if has_colors:
-			multimesh_res.set_instance_color(i, valid_colors[i])
-
-	# Embed a path-less copy in the imported scene; persist a separate duplicate as sidecar.
-	var embedded := multimesh_res.duplicate(true)
-	embedded.resource_path = ""
-	var sidecar := multimesh_res.duplicate(true)
+	var embedded := _new_multimesh(clean_mesh, valid_transforms, valid_colors)
+	var sidecar := _new_multimesh(clean_mesh, valid_transforms, valid_colors)
 
 	var res_dir := res_path.get_base_dir()
 	var dir_err := DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(res_dir))
@@ -432,6 +437,25 @@ func _build_multimesh_resource(
 		return {}
 
 	return {"path": res_path, "resource": embedded}
+
+## Do not copy a filled MultiMesh with duplicate(): it copies the buffer read back from the
+## RenderingServer, whose size can differ, and logs an engine error.
+static func _new_multimesh(
+	mesh: Mesh,
+	instance_transforms: Array[Transform3D],
+	instance_colors: Array[Color]
+) -> MultiMesh:
+	var multimesh := MultiMesh.new()
+	multimesh.transform_format = MultiMesh.TRANSFORM_3D
+	multimesh.use_custom_data = false
+	multimesh.use_colors = not instance_colors.is_empty()
+	multimesh.mesh = mesh.duplicate()
+	multimesh.instance_count = instance_transforms.size()
+	for i in range(instance_transforms.size()):
+		multimesh.set_instance_transform(i, instance_transforms[i])
+		if multimesh.use_colors:
+			multimesh.set_instance_color(i, instance_colors[i])
+	return multimesh
 
 func _manifest_transform_to_transform3d(t_data: Variant, index: int) -> Variant:
 	if not t_data is Dictionary:

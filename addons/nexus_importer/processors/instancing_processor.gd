@@ -1,8 +1,7 @@
 @tool
-extends Object
+extends RefCounted
 
 const PENDING_INSTANCES_META := "_nexus_pending_instances"
-const INSTANCES_RESOLVED_META := "_nexus_instances_resolved"
 
 const MAX_INSTANCING_ATTEMPTS_PER_IMPORT := 2048
 const MAX_PENDING_INSTANCES := 4096
@@ -10,6 +9,7 @@ const MAX_PENDING_INSTANCES := 4096
 var _asset_index_cache: Dictionary = {}
 var _asset_index_mtime: int = -1
 var _warned_missing_paths: Dictionary = {}
+var _warned_shared_asset_ids: Dictionary = {}
 var _instancing_attempts_this_import: int = 0
 var _import_budget_exhausted: bool = false
 var _budget_warning_emitted: bool = false
@@ -39,12 +39,13 @@ func _consume_instancing_budget(gltf_context: String) -> bool:
 	return false
 
 func process(node: Node, meta: Dictionary, root: Node) -> bool:
+	if not meta.has("nexus_placeholder_path") and not meta.has("nexus_asset_id"):
+		return false
+	if not node.scene_file_path.is_empty():
+		return false
 	var gltf_path: String = root.get_meta("_nexus_gltf_path", "")
 	var gltf_context: String = (" (in glTF: %s)" % gltf_path) if not gltf_path.is_empty() else ""
 	if not _consume_instancing_budget(gltf_context):
-		return false
-
-	if not node.scene_file_path.is_empty():
 		return false
 
 	var requested_path := ""
@@ -60,17 +61,11 @@ func process(node: Node, meta: Dictionary, root: Node) -> bool:
 			return false
 	elif meta.has("nexus_asset_id"):
 		var asset_id := str(meta["nexus_asset_id"])
-		requested_path = _resolve_scene_path_from_asset_id(asset_id, root, gltf_context)
+		requested_path = _resolve_scene_path_from_asset_id(asset_id, gltf_context)
 		if requested_path.is_empty():
+			_mark_pending_instance(root, node, "", meta, gltf_context)
 			return false
-		if not _marker_name_matches_asset(node.name, requested_path):
-			push_warning(
-				(
-					"Nexus Instancer: Marker '%s' resolves to '%s' (asset_id %s); "
-					+ "name mismatch - check for duplicate asset_ids in Blender.%s"
-				)
-				% [node.name, requested_path.get_file(), asset_id, gltf_context]
-			)
+		_warn_if_asset_id_shared(asset_id, requested_path, gltf_context)
 
 	if requested_path.is_empty():
 		return false
@@ -85,6 +80,14 @@ func process(node: Node, meta: Dictionary, root: Node) -> bool:
 	var scene_path := NexusSceneUtils.resolve_instanced_scene_path(requested_path)
 	if scene_path.is_empty():
 		_mark_pending_instance(root, node, requested_path, meta, gltf_context)
+		# The target glTF is not imported yet in this batch; the instance pass
+		# reimports this glTF once it is.
+		if (
+			NexusImportContext.should_defer_external_scene_loads()
+			and FileAccess.file_exists(requested_path)
+			and not gltf_path.is_empty()
+		):
+			NexusImportContext.mark_level_needs_instance_pass(gltf_path)
 		return false
 
 	if NexusImportContext.should_defer_external_scene_loads():
@@ -122,10 +125,7 @@ func _instantiate_scene(
 	instance.name = NexusUtils.unique_sibling_name(parent, base_name, node)
 	instance.transform = _sanitize_instance_transform(node.transform, gltf_context)
 
-	parent.remove_child(node)
-	parent.add_child(instance)
-	instance.owner = root
-	node.free()
+	NexusSceneUtils.replace_node_keeping_children(node, instance, parent, root)
 
 	print_verbose("Nexus Instancer: Replaced '%s' with instance of '%s'." % [instance.name, scene_path.get_file()])
 	return true
@@ -164,32 +164,51 @@ func _mark_pending_instance(
 	var node_path := ""
 	if root != null and node != null and node.is_inside_tree() and root.is_ancestor_of(node):
 		node_path = str(root.get_path_to(node))
+	var uuid := str(meta.get("uuid", ""))
+	if _has_pending_entry(pending, node_path, uuid, node.name):
+		return
 	pending.append({
 		"requested_path": requested_path,
 		"scene_path": resolved_scene_path,
 		"node_name": node.name,
 		"node_path": node_path,
-		"uuid": str(meta.get("uuid", "")),
+		"uuid": uuid,
 		"asset_id": meta.get("nexus_asset_id", ""),
 		"placeholder_path": meta.get("nexus_placeholder_path", ""),
 	})
 	root.set_meta(PENDING_INSTANCES_META, pending)
 
-	if not resolved_scene_path.is_empty():
-		return
+	if resolved_scene_path.is_empty():
+		_report_missing_target(requested_path, str(meta.get("nexus_asset_id", "")), gltf_context)
 
-	var asset_ref: String = (
-		" Referenced by asset ID '%s'." % meta.get("nexus_asset_id", "")
-		if meta.has("nexus_asset_id")
-		else ""
-	)
-	if _warned_missing_paths.has(requested_path):
+func _report_missing_target(requested_path: String, asset_id: String, gltf_context: String) -> void:
+	var warned_key := requested_path if not requested_path.is_empty() else asset_id
+	if _warned_missing_paths.has(warned_key):
 		return
-	_warned_missing_paths[requested_path] = true
+	_warned_missing_paths[warned_key] = true
+	if requested_path.is_empty():
+		push_error(
+			"Nexus Instancer: Asset ID '%s' not found.%s Placeholder kept; will retry on reimport."
+			% [asset_id, gltf_context]
+		)
+		return
+	var asset_ref := " Referenced by asset ID '%s'." % asset_id if not asset_id.is_empty() else ""
 	push_warning(
 		"Nexus Instancer: Target scene not found at '%s'.%s%s Placeholder kept; will retry on reimport."
 		% [requested_path, asset_ref, gltf_context]
 	)
+
+static func _has_pending_entry(pending: Array, node_path: String, uuid: String, node_name: String) -> bool:
+	for entry in pending:
+		if not entry is Dictionary:
+			continue
+		if str(entry.get("uuid", "")) != uuid or str(entry.get("node_name", "")) != node_name:
+			continue
+		# An entry stored at import time has no node path: the scene was not in the tree yet.
+		var entry_path := str(entry.get("node_path", ""))
+		if entry_path.is_empty() or node_path.is_empty() or entry_path == node_path:
+			return true
+	return false
 
 func _load_asset_index() -> Dictionary:
 	var asset_index_path = NexusPaths.asset_index_path()
@@ -212,7 +231,8 @@ func _load_asset_index() -> Dictionary:
 	_asset_index_mtime = mtime
 	return _asset_index_cache
 
-func _resolve_scene_path_from_asset_id(asset_id: String, root: Node, gltf_context: String) -> String:
+## Empty when the asset is not in the index; corrupt index entries are reported here.
+func _resolve_scene_path_from_asset_id(asset_id: String, gltf_context: String) -> String:
 	var asset_index = _load_asset_index()
 	var entry: Dictionary = (
 		asset_index[asset_id]
@@ -220,7 +240,6 @@ func _resolve_scene_path_from_asset_id(asset_id: String, root: Node, gltf_contex
 		else NexusAssetIndexLookup.index_entry_for_asset_id(asset_id)
 	)
 	if entry.is_empty():
-		push_error("Nexus Instancer: Asset ID '%s' not found.%s" % [asset_id, gltf_context])
 		return ""
 
 	if not entry is Dictionary:
@@ -237,21 +256,20 @@ func _resolve_scene_path_from_asset_id(asset_id: String, root: Node, gltf_contex
 
 	return base_gltf_path
 
-static func _marker_name_matches_asset(marker_name: String, resolved_gltf_path: String) -> bool:
-	var marker := str(marker_name).strip_edges()
-	if marker.is_empty() or resolved_gltf_path.is_empty():
-		return true
-	var asset_stem := resolved_gltf_path.get_file().get_basename()
-	if asset_stem.is_empty():
-		return true
-	var base := marker
-	while true:
-		var stripped := base.rstrip("0123456789")
-		if stripped.ends_with("_") and stripped.length() < base.length():
-			base = stripped.substr(0, stripped.length() - 1)
-			continue
-		break
-	return base == asset_stem
+func _warn_if_asset_id_shared(asset_id: String, resolved_path: String, gltf_context: String) -> void:
+	if _warned_shared_asset_ids.has(asset_id):
+		return
+	var paths := NexusAssetIndexLookup.gltf_paths_sharing_asset_id(asset_id)
+	if paths.size() < 2:
+		return
+	_warned_shared_asset_ids[asset_id] = true
+	push_warning(
+		(
+			"Nexus Instancer: Asset ID %s is used by %d exported glTFs (%s); markers resolve to '%s'. "
+			+ "In Blender, use Collection > Regenerate Asset ID on the copy.%s"
+		)
+		% [asset_id, paths.size(), ", ".join(paths), resolved_path, gltf_context]
+	)
 
 func retry_pending_instances(root: Node) -> int:
 	if NexusImportContext.should_defer_external_scene_loads():
@@ -268,7 +286,8 @@ func retry_pending_instances(root: Node) -> int:
 
 	var resolved := 0
 	var still_pending: Array = []
-	for entry in pending:
+	# process() re-marks entries it cannot resolve on the root meta, which is this same Array.
+	for entry in pending.duplicate():
 		if not entry is Dictionary:
 			continue
 		# Drop entries that point back at this composition - they can never resolve
@@ -376,24 +395,3 @@ func _find_placeholder_by_name(root: Node, node_name: String, uuid: String) -> N
 				if str(node_meta.get("uuid", "")) == uuid:
 					return candidate
 	return matches[0]
-
-static func has_unresolved_placeholders(root: Node) -> bool:
-	if root == null:
-		return false
-	var stack: Array[Node] = [root]
-	while not stack.is_empty():
-		var node: Node = stack.pop_back()
-		if not node.scene_file_path.is_empty():
-			for child in node.get_children():
-				stack.append(child)
-			continue
-		if node.has_meta("extras"):
-			var extras = node.get_meta("extras")
-			if extras is Dictionary and NexusSceneUtils.NEXUS_NODE_META in extras:
-				var node_meta = NexusSceneUtils.nexus_meta_from_extras(extras)
-				if not node_meta.is_empty():
-					if node_meta.has("nexus_asset_id") or node_meta.has("nexus_placeholder_path"):
-						return true
-		for child in node.get_children():
-			stack.append(child)
-	return false

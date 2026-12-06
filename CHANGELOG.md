@@ -2,7 +2,26 @@
 
 All notable changes to the Nexus Pipeline (Blender → Godot) are documented here.
 
-## [2.2.0] - 2026-10-02
+## [2.3.0] - 2026-12-06
+
+### Blender Addon (nexus_b2g)
+
+- Added Blender 5.3 support.
+- Optimize Mesh: **Texture Format** replaces the KTX2 checkbox and adds **WebP**. WebP textures are small, and Godot imports them without a plugin.
+- Optimize Mesh **Compressed** and **Mesh Instancing** need a decoder plugin in Godot, 4.8 included. Use **Clean** without one.
+- Alpha scissor materials record their cut-out texture, so Godot 4.8 keeps foliage, grass and fences from thinning out with distance. Export such materials again to get it.
+- Bug fixes and stability improvements.
+
+### Godot Addon (nexus_importer)
+
+- Godot 4.5 is supported and tested next to 4.6 and 4.7.
+- Command-line import for CI and build servers: `godot --headless --editor --path <project> -- --nexus-import` builds every scene and exits when the import is done.
+- Cameras keep their Blender clip range and field of view. Re-export levels with cameras to get it.
+- Vertex colors tint only materials that read the color attribute in Blender, the same way on every Godot version. Re-export assets whose materials read vertex colors.
+- **Reimport Assets** without a change in Blender leaves every file as it was, so version control shows no changes.
+- Bug fixes and stability improvements.
+
+## [2.2.0] - 2026-09-29
 
 ### Blender Addon (nexus_b2g)
 

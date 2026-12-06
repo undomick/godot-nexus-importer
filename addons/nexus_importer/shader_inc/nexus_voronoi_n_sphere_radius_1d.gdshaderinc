@@ -44,7 +44,7 @@ float voronoi_n_sphere_radius(VoronoiParams params, float coord)
   float closestPointOffset = 0.0;
   float minDistance = 3.402823466e+38;
   for (int i = -1; i <= 1; i++) {
-    float cellOffset = i;
+    float cellOffset = float(i);
     float pointPosition = cellOffset +
                           hash_float_to_float(cellPosition + cellOffset) * params.randomness;
     float distanceToPoint = abs(pointPosition - localPosition);
@@ -61,7 +61,7 @@ float voronoi_n_sphere_radius(VoronoiParams params, float coord)
     if (i == 0) {
       continue;
     }
-    float cellOffset = i + closestPointOffset;
+    float cellOffset = float(i) + closestPointOffset;
     float pointPosition = cellOffset +
                           hash_float_to_float(cellPosition + cellOffset) * params.randomness;
     float distanceToPoint = abs(closestPoint - pointPosition);

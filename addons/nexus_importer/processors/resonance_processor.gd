@@ -1,7 +1,15 @@
 @tool
-extends Object
+extends RefCounted
 
 ## Saves mesh sidecars to .res and attaches ResonanceStaticGeometry / ResonanceDynamicGeometry.
+
+# Mesh -> sidecar path of the scene being imported, so a shared mesh is saved once.
+var _mesh_paths: Dictionary = {}
+
+
+func begin_scene() -> void:
+	_mesh_paths.clear()
+
 
 func process(node: Node, node_meta: Dictionary, scene_meta: Dictionary, root: Node, stats: Dictionary) -> bool:
 	var shape_type = node_meta.get("nexus_mesh_collision_shape", "")
@@ -16,6 +24,8 @@ func process(node: Node, node_meta: Dictionary, scene_meta: Dictionary, root: No
 		return false
 
 	var discard_mesh = node_meta.get("discard_mesh", false) or node_meta.get("nexus_discard_mesh", false)
+	# Without the extension no resonance node replaces the mesh, so it has to stay visible.
+	discard_mesh = discard_mesh and NexusSceneUtils.resonance_extension_active()
 	var raw_material_path := str(node_meta.get("nexus_resonance_material_path", ""))
 	var material_path := NexusUtils.validate_index_path(raw_material_path)
 	if not raw_material_path.is_empty() and material_path.is_empty():
@@ -37,44 +47,20 @@ func process(node: Node, node_meta: Dictionary, scene_meta: Dictionary, root: No
 		short_name = node.name.substr((gltf_basename + "_").length())
 	var base_file = gltf_basename + "_" + NexusUtils.sanitize_node_name(short_name)
 
-	const RID_PATH_META := "nexus_resonance_mesh_rid_to_path"
-	var mesh_rid: RID = mesh_ref.get_rid()
-	var rid_valid: bool = mesh_rid.is_valid()
-	var rid_key: String = str(mesh_rid) if rid_valid else ""
-	var rid_to_path: Dictionary = root.get_meta(RID_PATH_META, {})
-
-	var mesh_path: String
-	if rid_valid and rid_to_path.has(rid_key):
-		mesh_path = rid_to_path[rid_key]
-	else:
-		var paths_used: Array = root.get_meta("nexus_resonance_paths_used", [])
-		var mesh_file = base_file + ".res"
-		mesh_path = NexusUtils.ensure_res_path(gltf_dir.path_join(mesh_file))
-		var idx = 0
-		while mesh_path in paths_used:
-			idx += 1
-			if idx == 1:
-				var rid_hex := _mesh_rid_file_suffix(mesh_ref.get_rid())
-				mesh_file = base_file + "_m" + rid_hex + ".res"
-			else:
-				mesh_file = base_file + "_" + str(idx) + ".res"
-			mesh_path = NexusUtils.ensure_res_path(gltf_dir.path_join(mesh_file))
-		paths_used.append(mesh_path)
-		root.set_meta("nexus_resonance_paths_used", paths_used)
-
+	var mesh_path: String = _mesh_paths.get(mesh_ref, "")
+	if mesh_path.is_empty():
+		mesh_path = _unused_mesh_path(gltf_dir, base_file)
 		var save_err = ResourceSaver.save(mesh_ref, mesh_path)
 		if save_err != OK:
 			push_error("Nexus Resonance: Failed to save mesh sidecar '%s': %s" % [mesh_path, error_string(save_err)])
 			return false
-
-		if rid_valid:
-			rid_to_path[rid_key] = mesh_path
-			root.set_meta(RID_PATH_META, rid_to_path)
+		_mesh_paths[mesh_ref] = mesh_path
 
 	var transform_rel = NexusTransformSanitize.transform_relative_to(root, node)
 	var transform_str = var_to_str(transform_rel)
 
 	if discard_mesh:
+		NexusSceneUtils.move_children(node, parent, root)
 		parent.remove_child(node)
 		node.free()
 
@@ -93,11 +79,11 @@ func process(node: Node, node_meta: Dictionary, scene_meta: Dictionary, root: No
 	return discard_mesh
 
 
-## Up to 8 hex chars from RID for stable sidecar names when the base filename collides (different meshes).
-func _mesh_rid_file_suffix(rid: RID) -> String:
-	if not rid.is_valid():
-		return "0"
-	var h := String.num_uint64(rid.get_id(), 16)
-	if h.length() > 8:
-		return h.substr(h.length() - 8, 8)
-	return h
+func _unused_mesh_path(gltf_dir: String, base_file: String) -> String:
+	var paths_used := _mesh_paths.values()
+	var mesh_path := NexusUtils.ensure_res_path(gltf_dir.path_join(base_file + ".res"))
+	var suffix := 1
+	while mesh_path in paths_used:
+		suffix += 1
+		mesh_path = NexusUtils.ensure_res_path(gltf_dir.path_join("%s_%d.res" % [base_file, suffix]))
+	return mesh_path

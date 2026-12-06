@@ -53,6 +53,12 @@ func queue_scene(gltf_path: String, scene_type: String = "") -> bool:
 		return false
 	if not NexusUtils.dict_find_path_key(_inherited_aborted, gltf_path).is_empty():
 		return false
+	# The instance pass reimports it with resolved instances and queues it afterwards.
+	if (
+		NexusImportContext.is_mass_import_active()
+		and NexusImportContext.is_level_pending_instance_pass(gltf_path)
+	):
+		return false
 	if not NexusSceneUtils.should_create_packed_scene(gltf_path):
 		return false
 	if NexusSceneUtils.is_composition_gltf(gltf_path):
@@ -123,12 +129,23 @@ func tick_scene_creation(reimport_manager: NexusReimportManager) -> bool:
 	var scene_type: String = _queue[file_to_process]
 	_queue.erase(file_to_process)
 	if scene_type == NexusPaths.SCENE_STYLE_INHERITED:
-		_inherited_creation_in_progress = true
-		build_inherited_scene_async(file_to_process)
+		_run_inherited_build(file_to_process)
 	else:
-		_wrapper_creation_in_progress = true
-		build_wrapper_scene_async(file_to_process)
+		_run_wrapper_build(file_to_process)
 	return true
+
+# A script error ends the build coroutine before it reaches its finish call.
+func _run_inherited_build(gltf_path: String) -> void:
+	_inherited_creation_in_progress = true
+	await build_inherited_scene_async(gltf_path)
+	if _inherited_creation_in_progress:
+		_finish_inherited_creation()
+
+func _run_wrapper_build(gltf_path: String) -> void:
+	_wrapper_creation_in_progress = true
+	await build_wrapper_scene_async(gltf_path)
+	if _wrapper_creation_in_progress:
+		_finish_wrapper_creation()
 
 func _highest_priority_queued_path() -> String:
 	if _queue.is_empty():
@@ -402,14 +419,6 @@ func build_inherited_scene_async(gltf_path: String) -> void:
 	var current_root = ei.get_edited_scene_root()
 	if current_root and not current_root.scene_file_path.is_empty():
 		previous_scene_path = current_root.scene_file_path
-		if not FileAccess.file_exists(previous_scene_path):
-			var close_err = ei.close_scene()
-			if close_err != OK and close_err != ERR_DOES_NOT_EXIST:
-				push_warning(
-					"Nexus Inherited: Could not close missing scene '%s': %s"
-					% [previous_scene_path.get_file(), error_string(close_err)]
-				)
-			previous_scene_path = ""
 
 	if not ResourceLoader.exists(gltf_path):
 		push_error("Nexus Inherited: glTF not found: %s" % gltf_path)
@@ -479,18 +488,14 @@ func build_inherited_scene_async(gltf_path: String) -> void:
 
 	if (
 		export_type == "MULTIMESH_MANIFEST"
-		and _find_multimesh_instance_recursive(root) == null
+		and NexusSceneUtils.find_first_node_of_type(root, &"MultiMeshInstance3D") == null
 	):
 		if not _inject_multimesh_tree_into_open_scene(root, gltf_path, meta):
 			_handle_multimesh_inherited_failure(
 				gltf_path,
 				"Opened glTF still has no MultiMeshInstance3D nodes after injection fallback"
 			)
-			var close_err_missing := ei.close_scene()
-			if close_err_missing != OK and close_err_missing != ERR_DOES_NOT_EXIST:
-				push_warning(
-					"Nexus Inherited: close_scene returned %s" % error_string(close_err_missing)
-				)
+			await _close_tab_by_path(ei, gltf_path)
 			return
 
 	_make_inherited_collision_shapes_editable(root)
@@ -511,7 +516,7 @@ func build_inherited_scene_async(gltf_path: String) -> void:
 		return
 	print_rich("[color=cyan]Nexus Inherited:[/color] Created '%s'." % tscn_path.get_file())
 
-	await _release_inherited_edit_tab(ei, root, tscn_path, previous_scene_path, inherited_was_open)
+	await _release_inherited_edit_tab(ei, tscn_path, previous_scene_path, inherited_was_open)
 
 	NexusEditorSceneGuard.stabilize_editor_after_close(ei)
 
@@ -591,12 +596,11 @@ func _inject_multimesh_tree_into_open_scene(
 
 	var processor := MultiMeshProcessor.new()
 	var composite: Node = processor.process(gltf_path, scene_meta)
-	processor.free()
 	if composite == null or composite.name == "MULTIMESH_ERROR":
 		if composite:
 			composite.free()
 		return false
-	if _find_multimesh_instance_recursive(composite) == null:
+	if NexusSceneUtils.find_first_node_of_type(composite, &"MultiMeshInstance3D") == null:
 		composite.free()
 		return false
 
@@ -610,16 +614,7 @@ func _inject_multimesh_tree_into_open_scene(
 		root.add_child(mm_child)
 		mm_child.owner = root
 	composite.free()
-	return _find_multimesh_instance_recursive(root) != null
-
-func _find_multimesh_instance_recursive(node: Node) -> MultiMeshInstance3D:
-	if node is MultiMeshInstance3D:
-		return node
-	for child in node.get_children():
-		var found := _find_multimesh_instance_recursive(child)
-		if found:
-			return found
-	return null
+	return NexusSceneUtils.find_first_node_of_type(root, &"MultiMeshInstance3D") != null
 
 func setup_animation_player(
 	root_node: Node,
@@ -656,7 +651,7 @@ func setup_animation_player(
 
 	var anim_list = library.get_animation_list()
 	if anim_list.size() > 0:
-		anim_player.set_meta("nexus_autoplay", anim_list[0])
+		anim_player.set_meta("nexus_autoplay", String(anim_list[0]))
 
 func _reuse_or_create_animation_player(root_node: Node, gltf_instance: Node) -> AnimationPlayer:
 	# Inherited: reuse the empty placeholder player to avoid @AnimationPlayer@ id clashes.
@@ -706,16 +701,17 @@ func _make_inherited_collision_shapes_editable(root: Node) -> void:
 			var col_shape := node as CollisionShape3D
 			if col_shape.shape:
 				col_shape.shape = col_shape.shape.duplicate(true)
+				NexusUtils.set_stable_scene_id(col_shape.shape, str(root.get_path_to(node)))
 		for child in node.get_children():
 			stack.append(child)
 
 func attach_resonance_nodes(gltf_instance: Node, resonance_nodes: Array) -> void:
 	if resonance_nodes.is_empty():
 		return
-	if not ClassDB.class_exists("ResonanceStaticGeometry"):
-		push_warning(
-			"Nexus Wrapper: Nexus Resonance addon not active. ResonanceGeometry nodes were skipped."
-		)
+	if not NexusSceneUtils.resonance_extension_active():
+		var message := "Nexus Wrapper: Nexus Resonance extension is not installed;"
+		message += " resonance geometry of '%s' was not imported." % gltf_instance.name
+		push_warning(message)
 		return
 	for entry in resonance_nodes:
 		if not entry is Dictionary:
@@ -736,9 +732,7 @@ func _instantiate_resonance_node(entry: Dictionary, gltf_instance: Node) -> Node
 		return null
 	var shape_type: String = entry.get("type", "RESONANCE_STATIC")
 	var discard_mesh = entry.get("discard_mesh", false)
-	var base_name = NexusUtils.sanitize_node_name(entry.get("node_name", "Resonance"))
-	if base_name.is_empty():
-		base_name = "Resonance"
+	var base_name = NexusUtils.sanitize_node_name(entry.get("node_name", NexusUtils.FALLBACK_NODE_NAME))
 
 	var mesh_path: String = entry.get("mesh_path", "")
 	if not mesh_path.is_empty():
@@ -773,8 +767,6 @@ func _instantiate_resonance_from_sidecar(
 		return null
 	var name_from_res = mesh_path.get_file().get_basename()
 	base_name = NexusUtils.sanitize_node_name(name_from_res)
-	if base_name.is_empty():
-		base_name = "Resonance"
 	var transform_str: String = entry.get("transform_str", "")
 	var resonance_node := _create_resonance_geometry_node(shape_type)
 	if not transform_str.is_empty():
@@ -863,73 +855,17 @@ func _abort_composition_inherited_for_placeholders(gltf_path: String, reason: St
 		% [gltf_path.get_file(), reason]
 	)
 
-func _composition_placeholders_have_missing_targets(root: Node) -> bool:
-	## True when unresolved markers point at deleted/missing assets (reimport cannot help).
-	if root == null:
-		return false
-	var stack: Array[Node] = [root]
-	while not stack.is_empty():
-		var node: Node = stack.pop_back()
-		if not node.scene_file_path.is_empty():
-			for child in node.get_children():
-				stack.append(child)
-			continue
-		if node.has_meta("extras"):
-			var extras = node.get_meta("extras")
-			if extras is Dictionary and NexusSceneUtils.NEXUS_NODE_META in extras:
-				var node_meta = NexusSceneUtils.nexus_meta_from_extras(extras)
-				if not node_meta.is_empty():
-					var asset_id := str(node_meta.get("nexus_asset_id", "")).strip_edges()
-					var placeholder_path := str(node_meta.get("nexus_placeholder_path", "")).strip_edges()
-					if asset_id.is_empty() and placeholder_path.is_empty():
-						pass
-					elif not asset_id.is_empty():
-						if _asset_id_instance_target_missing(asset_id):
-							return true
-					elif not placeholder_path.is_empty():
-						if NexusSceneUtils.resolve_packed_scene_path(placeholder_path).is_empty():
-							return true
-		for child in node.get_children():
-			stack.append(child)
-	return false
-
-func _asset_id_instance_target_missing(asset_id: String) -> bool:
-	var asset_index := NexusUtils.load_index_json(
-		NexusPaths.asset_index_path(),
-		"asset_index.json",
-		false,
-	)
-	if not asset_index.has(asset_id):
-		return true
-	var entry = asset_index[asset_id]
-	if not entry is Dictionary:
-		return true
-	var gltf_path := NexusUtils.validate_index_path(str(entry.get("relative_path", "")))
-	if gltf_path.is_empty() or not FileAccess.file_exists(gltf_path):
-		return true
-	# Prefer derived scenes, but glTF fallback still counts as resolvable.
-	return NexusSceneUtils.resolve_instanced_scene_path(gltf_path).is_empty()
-
 func _ensure_composition_instances_resolved(
 	ei: EditorInterface, root: Node, gltf_path: String
 ) -> Node:
-	# Unresolved placeholders must be fixed in .import via non-deferred reimport,
-	# not resolved locally (would bake yellow placeholders + _001 overrides).
+	# Resolvable placeholders are fixed in .import via non-deferred reimport, not locally:
+	# resolving them here would bake placeholders and _001 overrides into the scene.
 	if not NexusSceneUtils.is_composition_gltf(gltf_path):
 		return root
-	if not InstancingProcessor.has_unresolved_placeholders(root):
+	# A reimport cannot create missing targets; those placeholders stay in the scene.
+	if not NexusSceneUtils.has_resolvable_placeholders(root):
 		_erase_placeholder_retry(gltf_path)
 		return root
-
-	# Missing targets cannot be fixed by reimport; abort to stop tab thrashing.
-	if _composition_placeholders_have_missing_targets(root):
-		_abort_composition_inherited_for_placeholders(
-			gltf_path,
-			"has unresolved instance placeholders with missing target scenes"
-		)
-		await _close_tab_by_path(ei, gltf_path)
-		NexusEditorSceneGuard.stabilize_editor_after_close(ei)
-		return null
 
 	var retry_key := NexusUtils.dict_bind_path(_placeholder_retry_counts, gltf_path)
 	var retries: int = int(_placeholder_retry_counts.get(retry_key, 0))
@@ -974,7 +910,7 @@ func _ensure_composition_instances_resolved(
 		await _close_tab_by_path(ei, gltf_path)
 		NexusEditorSceneGuard.stabilize_editor_after_close(ei)
 		return null
-	if InstancingProcessor.has_unresolved_placeholders(reopened):
+	if NexusSceneUtils.has_resolvable_placeholders(reopened):
 		_abort_composition_inherited_for_placeholders(
 			gltf_path,
 			"still unresolved after non-deferred reimport"
@@ -991,9 +927,7 @@ func _resolve_instances_before_inherited_save(root: Node, gltf_path: String) -> 
 	if gltf_path.is_empty():
 		return
 	var composition_rebuild := NexusSceneUtils.is_composition_gltf(gltf_path)
-	if not composition_rebuild and root.get_meta(InstancingProcessor.INSTANCES_RESOLVED_META, false):
-		return
-	if not composition_rebuild and not InstancingProcessor.has_unresolved_placeholders(root):
+	if not composition_rebuild and not NexusSceneUtils.has_resolvable_placeholders(root):
 		return
 	if not root.get_meta("_nexus_gltf_path", ""):
 		root.set_meta("_nexus_gltf_path", gltf_path)
@@ -1004,21 +938,15 @@ func _resolve_instances_before_inherited_save(root: Node, gltf_path: String) -> 
 	processor.reset_import_budget()
 	processor.retry_pending_instances(root)
 	_resolve_asset_id_nodes_recursively(root, root, processor)
-	if composition_rebuild:
-		root.set_meta(InstancingProcessor.INSTANCES_RESOLVED_META, true)
 
 func _release_inherited_edit_tab(
 	editor_interface: EditorInterface,
-	saved_root: Node,
 	saved_tscn_path: String,
 	previous_scene_path: String,
 	inherited_was_open: bool = false,
 ) -> void:
 	if editor_interface == null:
 		return
-	if saved_root != null and is_instance_valid(saved_root):
-		editor_interface.set_object_edited(saved_root, false)
-
 	if NexusEditorSceneGuard.should_close_tab_after_inherited_save(saved_tscn_path, inherited_was_open):
 		await _close_tab_by_path(editor_interface, saved_tscn_path)
 
@@ -1047,23 +975,18 @@ func _is_scene_open(editor_interface: EditorInterface, scene_path: String) -> bo
 func _close_tab_by_path(editor_interface: EditorInterface, scene_path: String) -> void:
 	if editor_interface == null or scene_path.is_empty():
 		return
-	var canonical := scene_path.replace("\\", "/")
 	NexusEditorViewportGuard.push_pause(editor_interface)
 
-	# Activate the target tab so close_scene hits it.
-	var edited_root := editor_interface.get_edited_scene_root()
-	var edited_path := ""
-	if edited_root != null and not edited_root.scene_file_path.is_empty():
-		edited_path = edited_root.scene_file_path.replace("\\", "/")
-	if edited_path != canonical and _is_scene_open(editor_interface, canonical):
+	# close_scene() closes the active tab and discards its unsaved changes.
+	if (
+		not _is_edited_scene(editor_interface, scene_path)
+		and _is_scene_open(editor_interface, scene_path)
+	):
 		editor_interface.open_scene_from_path(scene_path, false)
 		for _i in SCENE_LOAD_WAIT_FRAMES:
 			await _plugin.get_tree().process_frame
 
-	edited_root = editor_interface.get_edited_scene_root()
-	if edited_root != null and is_instance_valid(edited_root):
-		editor_interface.set_object_edited(edited_root, false)
-	if editor_interface.get_edited_scene_root() == null:
+	if not _is_edited_scene(editor_interface, scene_path):
 		NexusEditorViewportGuard.pop_pause(editor_interface)
 		return
 	var close_err := editor_interface.close_scene()
@@ -1072,6 +995,15 @@ func _close_tab_by_path(editor_interface: EditorInterface, scene_path: String) -
 	for _i in SCENE_LOAD_WAIT_FRAMES:
 		await _plugin.get_tree().process_frame
 	NexusEditorViewportGuard.pop_pause(editor_interface)
+
+# An inherited glTF tab has no file path until it is saved.
+func _is_edited_scene(editor_interface: EditorInterface, scene_path: String) -> bool:
+	var root := editor_interface.get_edited_scene_root()
+	if root == null:
+		return false
+	if root.scene_file_path.is_empty():
+		return _is_expected_inherited_edit_root(root, scene_path)
+	return NexusUtils.path_identity_key(root.scene_file_path) == NexusUtils.path_identity_key(scene_path)
 
 func _canonical_gltf_path(gltf_path: String) -> String:
 	return NexusUtils.canonical_res_path(gltf_path)
@@ -1106,11 +1038,11 @@ func _is_expected_inherited_edit_root(root: Node, gltf_path: String) -> bool:
 		return false
 
 	var expected := _canonical_gltf_path(gltf_path)
-	var edited_path := root.scene_file_path.replace("\\", "/")
-	if _scene_paths_match_gltf(edited_path, expected):
-		return true
+	# A saved scene is the glTF itself or a scene the user owns, even when it shares the stem.
+	if not root.scene_file_path.is_empty():
+		var saved_key := NexusUtils.path_identity_key(root.scene_file_path)
+		return saved_key == NexusUtils.path_identity_key(expected)
 
-	# glTF editor tabs often leave scene_file_path empty on the root.
 	var meta_path := str(root.get_meta("_nexus_gltf_path", "")).replace("\\", "/")
 	if _scene_paths_match_gltf(meta_path, expected):
 		return true

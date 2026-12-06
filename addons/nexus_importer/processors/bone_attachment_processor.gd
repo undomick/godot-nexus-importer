@@ -1,5 +1,5 @@
 @tool
-extends Object
+extends RefCounted
 
 func process(node: Node3D, meta: Dictionary, root: Node) -> bool:
 	meta = _resolve_attachment_meta(node, meta)
@@ -13,7 +13,7 @@ func process(node: Node3D, meta: Dictionary, root: Node) -> bool:
 		)
 		return false
 
-	var skeleton = _find_skeleton_for_node(node, root, meta)
+	var skeleton = _find_skeleton_for_node(node, root)
 	if not skeleton:
 		push_warning(
 			"Nexus Attacher: Could not find a Skeleton3D node in the scene for node '%s'."
@@ -24,13 +24,13 @@ func process(node: Node3D, meta: Dictionary, root: Node) -> bool:
 	if node == skeleton or node.is_ancestor_of(skeleton):
 		return false
 
-	var godot_bone_name = bone_name.replace(":", "_")
-	var bone_idx = skeleton.find_bone(godot_bone_name)
+	var bone_idx := NexusAnimPaths.find_exported_bone(skeleton, str(bone_name))
 	if bone_idx < 0:
 		push_warning(
-			"Nexus Attacher: Bone '%s' not found in skeleton for node '%s'." % [godot_bone_name, node.name]
+			"Nexus Attacher: Bone '%s' not found in skeleton for node '%s'." % [bone_name, node.name]
 		)
 		return false
+	var godot_bone_name := skeleton.get_bone_name(bone_idx)
 
 	var offset := _resolve_bone_offset(node, root, skeleton, bone_idx, meta)
 	var parent = node.get_parent()
@@ -124,14 +124,8 @@ func _ensure_bone_target(
 func _get_node_world_transform_from_gltf(gltf_path: String, node_name: String, meta: Dictionary, ignore_scale: bool = false):
 	if gltf_path.is_empty() or not FileAccess.file_exists(gltf_path):
 		return null
-	var json_text: String = NexusUtils.get_gltf_json_text(gltf_path)
-	if json_text.is_empty():
-		return null
-	var json = JSON.new()
-	if json.parse(json_text) != OK:
-		return null
-	var gltf = json.get_data()
-	if gltf == null:
+	var gltf := NexusUtils.get_gltf_json(gltf_path)
+	if gltf.is_empty():
 		return null
 	var nodes = gltf.get("nodes", [])
 	if nodes.is_empty():
@@ -208,15 +202,7 @@ func _is_skeleton_child(node: Node, skeleton: Skeleton3D) -> bool:
 	return node.get_parent() == skeleton
 
 
-func _find_skeleton_for_node(node: Node, root: Node, meta: Dictionary) -> Skeleton3D:
-	var attach = meta.get("nexus_bone_attachment", {})
-	var named := ""
-	if attach is Dictionary:
-		named = str(attach.get("skeleton_name", "")).strip_edges()
-	if not named.is_empty():
-		var by_name := _find_named_skeleton(root, named)
-		if by_name:
-			return by_name
+func _find_skeleton_for_node(node: Node, root: Node) -> Skeleton3D:
 	var current: Node = node.get_parent()
 	while current:
 		if current is Skeleton3D:
@@ -226,16 +212,6 @@ func _find_skeleton_for_node(node: Node, root: Node, meta: Dictionary) -> Skelet
 				return child
 		current = current.get_parent()
 	return _find_skeleton_in_scene(root)
-
-
-func _find_named_skeleton(root: Node, skeleton_name: String) -> Skeleton3D:
-	if root is Skeleton3D and root.name == skeleton_name:
-		return root
-	for child in root.get_children():
-		var found := _find_named_skeleton(child, skeleton_name)
-		if is_instance_valid(found):
-			return found
-	return null
 
 
 func _find_skeleton_in_scene(root: Node) -> Skeleton3D:

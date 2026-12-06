@@ -29,4 +29,7 @@ func get_nexus_markers(anim_name: String = "") -> Array[Dictionary]:
 	var anim = get_animation(name_to_use)
 	if not anim:
 		return []
-	return anim.get_meta("nexus_markers", [])
+	var markers: Array[Dictionary] = []
+	# The meta is stored untyped, and returning it directly is a script error.
+	markers.assign(anim.get_meta("nexus_markers", []))
+	return markers

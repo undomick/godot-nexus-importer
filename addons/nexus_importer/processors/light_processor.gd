@@ -1,5 +1,5 @@
 @tool
-extends Object
+extends RefCounted
 
 const BLENDER_WATTS_TO_GODOT := 0.01
 const DIRECTIONAL_ENERGY_CAP := 5.0
@@ -52,10 +52,7 @@ func process(node: Node, meta: Dictionary, root: Node) -> bool:
 	_apply_gobo(new_light, light_data)
 	_apply_node_visibility_props(new_light, meta)
 
-	parent.remove_child(node)
-	parent.add_child(new_light)
-	new_light.owner = root
-	node.free()
+	NexusSceneUtils.replace_node_keeping_children(node, new_light, parent, root)
 	return true
 
 func _apply_common_props(light: Light3D, data: Dictionary) -> void:
@@ -146,6 +143,7 @@ func _apply_area_props(light: Light3D, data: Dictionary) -> void:
 		)
 	else:
 		light.area_size = Vector2(1.0, 1.0)
+	_warn_round_area_shape(light, str(data.get("area_shape", "")))
 
 	var shadow_enabled := bool(data.get("shadow_enabled", data.get("use_shadow", false)))
 	light.area_range = NexusLightSanitize.clamp_area_range(
@@ -162,6 +160,15 @@ func _apply_area_props(light: Light3D, data: Dictionary) -> void:
 	if data.has("light_size"):
 		var pcss_size = float(data["light_size"])
 		light.light_size = pcss_size if pcss_size > 0.0 else 0.5
+
+## AreaLight3D has no shape property, so it is always a rectangle.
+func _warn_round_area_shape(light: Light3D, area_shape: String) -> void:
+	if area_shape not in ["DISK", "ELLIPSE"]:
+		return
+	push_warning(
+		"Nexus Importer: Area light '%s' has shape %s in Blender; Godot renders it as a rectangle."
+		% [light.name, area_shape]
+	)
 
 func _apply_gobo(light: Light3D, data: Dictionary) -> void:
 	if not data.has("gobo"):

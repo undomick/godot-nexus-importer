@@ -2,8 +2,10 @@ class_name NexusImportState
 extends RefCounted
 
 ## Persists last successful import metadata per glTF to avoid redundant catch-up scans.
+## Changes stay in memory until flush().
 
-const STATE_PATH := "user://nexus_import_state.json"
+# user:// is keyed by project name, so two checkouts of one project would share it.
+const STATE_PATH := "res://.godot/nexus_import_state.json"
 
 static var _entries: Dictionary = {}
 static var _loaded := false
@@ -28,9 +30,10 @@ static func _ensure_loaded() -> void:
 		_entries = data
 
 
-static func _save_if_dirty() -> void:
+static func flush() -> void:
 	if not _dirty:
 		return
+	DirAccess.make_dir_recursive_absolute(STATE_PATH.get_base_dir())
 	var file := FileAccess.open(STATE_PATH, FileAccess.WRITE)
 	if file == null:
 		return
@@ -48,10 +51,6 @@ static func get_entry(gltf_path: String) -> Dictionary:
 	return entry if entry is Dictionary else {}
 
 
-static func has_entry(gltf_path: String) -> bool:
-	return not get_entry(gltf_path).is_empty()
-
-
 static func mark_imported(gltf_path: String, index_content_hash: String = "") -> void:
 	if gltf_path.is_empty() or not FileAccess.file_exists(gltf_path):
 		return
@@ -65,7 +64,6 @@ static func mark_imported(gltf_path: String, index_content_hash: String = "") ->
 	}
 	_clear_build_abort_fields(canonical)
 	_dirty = true
-	_save_if_dirty()
 
 
 static func mark_build_aborted(gltf_path: String, reason: String = "") -> void:
@@ -86,7 +84,6 @@ static func mark_build_aborted(gltf_path: String, reason: String = "") -> void:
 		entry["build_abort_reason"] = trimmed
 	_entries[canonical] = entry
 	_dirty = true
-	_save_if_dirty()
 
 
 static func is_build_aborted(gltf_path: String) -> bool:
@@ -110,7 +107,6 @@ static func clear_build_abort(gltf_path: String) -> void:
 	if not _clear_build_abort_fields(canonical):
 		return
 	_dirty = true
-	_save_if_dirty()
 
 
 static func _clear_build_abort_fields(canonical: String) -> bool:

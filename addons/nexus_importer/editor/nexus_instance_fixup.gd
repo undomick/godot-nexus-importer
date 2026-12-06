@@ -24,7 +24,7 @@ func resolve_composition_instances(gltf_path: String) -> Dictionary:
 		return _failure("could not instantiate imported glTF")
 
 	root.set_meta("_nexus_gltf_path", gltf_path)
-	NexusSceneUtils.inject_nexus_node_extras_from_gltf(root, gltf_path)
+	NexusGltfExtras.inject_nexus_node_extras_from_gltf(root, gltf_path)
 	_instancing_processor.reset_import_budget()
 
 	var resolved := _resolve_instances_in_tree(root)

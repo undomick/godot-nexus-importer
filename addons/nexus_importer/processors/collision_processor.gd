@@ -1,5 +1,5 @@
 @tool
-extends Object
+extends RefCounted
 
 const RootProcessor = preload("res://addons/nexus_importer/processors/root_processor.gd")
 const COLLISION_SHAPES_DIR := "collisionshapes"
@@ -40,10 +40,7 @@ func process(node: Node, node_meta: Dictionary, scene_meta: Dictionary, root: No
 
 	if should_replace:
 		col_shape_node.name = node.name
-		parent.remove_child(node)
-		collision_parent.add_child(col_shape_node)
-		col_shape_node.owner = root
-		node.free()
+		NexusSceneUtils.replace_node_keeping_children(node, col_shape_node, collision_parent, root)
 		return true
 
 	col_shape_node.name = node.name + "_Col"
@@ -136,9 +133,7 @@ func _apply_collision_meta(
 	if node_meta.has("nexus_metadata"):
 		for k in node_meta["nexus_metadata"]:
 			final_meta[k] = node_meta["nexus_metadata"][k]
-	if node_meta.has("nexus_surface_override") and not final_meta.has("surface"):
-		final_meta["surface"] = node_meta["nexus_surface_override"]
-	elif scene_meta.has("physics_surface_name") and not final_meta.has("surface"):
+	if scene_meta.has("physics_surface_name") and not final_meta.has("surface"):
 		var legacy = scene_meta["physics_surface_name"]
 		if not legacy.is_empty():
 			final_meta["surface"] = legacy
@@ -203,15 +198,46 @@ func _externalize_separation_ray_shape(shape: Shape3D, root: Node, node_name: St
 		push_warning("Nexus Collision: Could not create shape folder '%s'." % shapes_dir)
 		return shape
 
-	var safe_name := NexusUtils.sanitize_path_segment(node_name)
-	var shape_path := shapes_dir.path_join("%s.tres" % safe_name)
+	var file_name := "%s_%s.tres" % [gltf_path.get_file().get_basename(), node_name]
+	var shape_path := shapes_dir.path_join(NexusUtils.sanitize_path_segment(file_name))
+	var uid := _tres_header_uid(shape_path)
 	var save_err := ResourceSaver.save(shape, shape_path)
 	if save_err != OK:
 		push_warning("Nexus Collision: Could not save shape to '%s'." % shape_path)
 		return shape
+	_keep_and_register_uid(shape_path, uid)
 
 	var loaded := ResourceLoader.load(shape_path) as Shape3D
 	return loaded if loaded else shape
+
+## Saving can drop or replace the UID the imported scene refers to, and the editor has not
+## registered the file yet during the import, so the old UID is written back and registered.
+func _keep_and_register_uid(shape_path: String, previous_uid: int) -> void:
+	var uid := _tres_header_uid(shape_path)
+	if previous_uid != ResourceUID.INVALID_ID and uid != previous_uid:
+		ResourceSaver.set_uid(shape_path, previous_uid)
+		uid = previous_uid
+	if uid == ResourceUID.INVALID_ID:
+		return
+	if ResourceUID.has_id(uid):
+		ResourceUID.set_id(uid, shape_path)
+	else:
+		ResourceUID.add_id(uid, shape_path)
+
+## Read from the file: ResourceLoader.get_resource_uid on 4.7 only knows UIDs the editor registered.
+static func _tres_header_uid(path: String) -> int:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return ResourceUID.INVALID_ID
+	var header := file.get_line()
+	var start := header.find('uid="')
+	if start < 0:
+		return ResourceUID.INVALID_ID
+	start += 'uid="'.length()
+	var end := header.find('"', start)
+	if end < 0:
+		return ResourceUID.INVALID_ID
+	return ResourceUID.text_to_id(header.substr(start, end - start))
 
 func _create_mesh_shape(mesh: Mesh, shape_type: String, offset: Vector3) -> Shape3D:
 	if not mesh:

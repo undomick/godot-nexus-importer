@@ -131,3 +131,7 @@ static func next_priority_with_paths(paths: Array, start_priority: int) -> int:
 		if not paths_at_priority(paths, priority).is_empty():
 			return priority
 	return -1
+
+
+static func first_priority_paths(paths: Array) -> Array[String]:
+	return paths_at_priority(paths, next_priority_with_paths(paths, PRIORITY_ASSET))

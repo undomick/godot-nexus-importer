@@ -5,6 +5,7 @@ extends RefCounted
 
 
 var _purged_binary_import_warned: Dictionary = {}
+var _kept_uids: Dictionary = {}
 var _on_queue_reimport: Callable = Callable()
 
 
@@ -36,11 +37,23 @@ func fix_import_config_if_needed(gltf_path: String, do_write: bool = true) -> bo
 			)
 			import_config = ConfigFile.new()
 			_salvage_sidecar_fields(import_config, import_config_path)
+			# The rebuilt sidecar is the plugin's, so it needs the fresh-import glTF options.
+			if import_config.has_section_key("remap", "importer"):
+				import_config.erase_section_key("remap", "importer")
 
-	if not config_corrupt and not NexusSceneUtils.import_config_has_drift(gltf_path, import_config, meta):
+	var kept_uid := _take_kept_uid(gltf_path, import_config)
+	if (
+		not config_corrupt
+		and kept_uid.is_empty()
+		and not NexusImportConfig.import_config_has_drift(gltf_path, import_config, meta)
+	):
 		return false
 
-	NexusSceneUtils.apply_desired_import_config_params(gltf_path, import_config, meta)
+	NexusImportConfig.apply_desired_import_config_params(gltf_path, import_config, meta)
+	if not kept_uid.is_empty():
+		if do_write:
+			_forget_replaced_uid(gltf_path, import_config)
+		import_config.set_value("remap", "uid", kept_uid)
 
 	if config_corrupt:
 		import_config.set_value("remap", "importer", "scene")
@@ -57,31 +70,99 @@ func fix_import_config_if_needed(gltf_path: String, do_write: bool = true) -> bo
 			return false
 	return true
 
+## Call before the editor's first import. Godot would give an unreadable sidecar a new UID and
+## legacy option values. Removing it makes the file import like a new one; the config fix restores the UID.
+## A readable sidecar Godot has not imported with would also get legacy glTF option values,
+## so it gets the config fix first.
+func prepare_sidecars_for_first_import() -> void:
+	if not NexusPaths.auto_import_enabled():
+		return
+	for gltf_path in _nexus_gltf_paths():
+		_set_aside_unreadable_sidecar(gltf_path)
+		_fix_sidecar_godot_has_not_imported_with(gltf_path)
+
+func _fix_sidecar_godot_has_not_imported_with(gltf_path: String) -> void:
+	var import_path := gltf_path + ".import"
+	if not FileAccess.file_exists(import_path):
+		return
+	var loaded := NexusUtils.load_text_config(import_path)
+	if loaded.ok and not NexusImportConfig.godot_imported_with(loaded.config):
+		fix_import_config_if_needed(gltf_path)
+
+func _set_aside_unreadable_sidecar(gltf_path: String) -> void:
+	var import_path := gltf_path + ".import"
+	if not FileAccess.file_exists(import_path) or NexusUtils.load_text_config(import_path).ok:
+		return
+	var uid := _unreadable_sidecar_uid(gltf_path, import_path)
+	if uid.is_empty():
+		return
+	if DirAccess.remove_absolute(ProjectSettings.globalize_path(import_path)) != OK:
+		return
+	_kept_uids[NexusUtils.dict_bind_path(_kept_uids, gltf_path)] = uid
+	push_warning(
+		"Nexus: Import file '%s' was unreadable; it is rebuilt and keeps %s."
+		% [import_path.get_file(), uid]
+	)
+
+func _unreadable_sidecar_uid(gltf_path: String, import_path: String) -> String:
+	var salvaged := ConfigFile.new()
+	_salvage_sidecar_fields(salvaged, import_path)
+	if salvaged.has_section_key("remap", "uid"):
+		return str(salvaged.get_value("remap", "uid"))
+	var uid := _cached_uid(gltf_path)
+	if uid == ResourceUID.INVALID_ID:
+		return ""
+	return ResourceUID.id_to_text(uid)
+
+## ResourceUID has no path-to-UID lookup that does not read the sidecar itself.
+## uid_cache.bin is a u32 count, then per entry a u64 id, a u32 length and the UTF-8 path.
+func _cached_uid(path: String) -> int:
+	var cache_path := EditorInterface.get_editor_paths().get_project_settings_dir().get_base_dir()
+	var file := FileAccess.open(cache_path.path_join("uid_cache.bin"), FileAccess.READ)
+	if file == null:
+		return ResourceUID.INVALID_ID
+	var path_key := NexusUtils.path_identity_key(path)
+	var entry_count := file.get_32()
+	for _i in entry_count:
+		var id := file.get_64()
+		var length := file.get_32()
+		if length > file.get_length() - file.get_position():
+			break
+		var entry_path := file.get_buffer(length).get_string_from_utf8()
+		if NexusUtils.path_identity_key(entry_path) == path_key:
+			return id
+	return ResourceUID.INVALID_ID
+
+## Godot's own UID for the file stays in uid_cache.bin otherwise, and a later lookup could find it.
+func _forget_replaced_uid(gltf_path: String, import_config: ConfigFile) -> void:
+	var uid_text := str(import_config.get_value("remap", "uid", ""))
+	if uid_text.is_empty():
+		return
+	var uid := ResourceUID.text_to_id(uid_text)
+	if not ResourceUID.has_id(uid):
+		return
+	var uid_path := NexusUtils.path_identity_key(ResourceUID.get_id_path(uid))
+	if uid_path == NexusUtils.path_identity_key(gltf_path):
+		ResourceUID.remove_id(uid)
+
+## The UID set aside for gltf_path while the sidecar does not carry it; forgets it once it does.
+func _take_kept_uid(gltf_path: String, import_config: ConfigFile) -> String:
+	var key := NexusUtils.dict_find_path_key(_kept_uids, gltf_path)
+	if key.is_empty():
+		return ""
+	var kept_uid := str(_kept_uids[key])
+	if str(import_config.get_value("remap", "uid", "")) == kept_uid:
+		_kept_uids.erase(key)
+		return ""
+	return kept_uid
+
 func prime_nexus_import_configs() -> int:
+	if not NexusPaths.auto_import_enabled():
+		return 0
 	_purge_binary_import_sidecars()
 	var updated := 0
 	var reimport_paths: Array[String] = []
-	var asset_index := NexusUtils.load_index_json(
-		NexusPaths.asset_index_path(),
-		"asset_index.json",
-		false,
-	)
-	var gltf_to_index_entry := index_entries_by_gltf_path(asset_index)
-
-	for asset_id in asset_index.keys():
-		var entry = asset_index[asset_id]
-		if not entry is Dictionary:
-			continue
-		var rel_path := str(entry.get("relative_path", ""))
-		var gltf_path := NexusUtils.validate_index_path(rel_path)
-		if gltf_path.is_empty() or not FileAccess.file_exists(gltf_path):
-			continue
-		if _prime_import_config_for_path(gltf_path, reimport_paths):
-			updated += 1
-
-	for gltf_path in _discover_nexus_gltf_paths():
-		if gltf_to_index_entry.has(gltf_path):
-			continue
+	for gltf_path in _nexus_gltf_paths():
 		if _prime_import_config_for_path(gltf_path, reimport_paths):
 			updated += 1
 
@@ -100,6 +181,28 @@ func _prime_import_config_for_path(
 	if gltf_path not in reimport_paths:
 		reimport_paths.append(gltf_path)
 	return true
+
+func _nexus_gltf_paths() -> Array[String]:
+	var paths: Array[String] = []
+	var asset_index := NexusUtils.load_index_json(
+		NexusPaths.asset_index_path(),
+		"asset_index.json",
+		false,
+	)
+	var gltf_to_index_entry := index_entries_by_gltf_path(asset_index)
+	for asset_id in asset_index.keys():
+		var entry = asset_index[asset_id]
+		if not entry is Dictionary:
+			continue
+		var rel_path := str(entry.get("relative_path", ""))
+		var gltf_path := NexusUtils.validate_index_path(rel_path)
+		if gltf_path.is_empty() or not FileAccess.file_exists(gltf_path):
+			continue
+		paths.append(gltf_path)
+	for gltf_path in _discover_nexus_gltf_paths():
+		if not gltf_to_index_entry.has(gltf_path):
+			paths.append(gltf_path)
+	return paths
 
 static func index_entries_by_gltf_path(asset_index: Dictionary) -> Dictionary:
 	var result: Dictionary = {}

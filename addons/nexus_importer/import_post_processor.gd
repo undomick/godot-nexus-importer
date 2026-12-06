@@ -15,7 +15,6 @@ const MultiMeshProcessor = preload("res://addons/nexus_importer/processors/multi
 const NavMeshProcessor = preload("res://addons/nexus_importer/processors/navmesh_processor.gd")
 const NodeProcessor = preload("res://addons/nexus_importer/processors/node_processor.gd")
 const RootProcessor = preload("res://addons/nexus_importer/processors/root_processor.gd")
-const VertexColorProcessor = preload("res://addons/nexus_importer/processors/vertex_color_processor.gd")
 const UvLayerProcessor = preload("res://addons/nexus_importer/processors/uv_layer_processor.gd")
 const CameraProcessor = preload("res://addons/nexus_importer/processors/camera_processor.gd")
 const PathProcessor = preload("res://addons/nexus_importer/processors/path_processor.gd")
@@ -32,28 +31,22 @@ var multimesh_processor = MultiMeshProcessor.new()
 var navmesh_processor = NavMeshProcessor.new()
 var node_processor = NodeProcessor.new()
 var root_processor = RootProcessor.new()
-var vertex_color_processor = VertexColorProcessor.new()
 var uv_layer_processor = UvLayerProcessor.new()
 var camera_processor = CameraProcessor.new()
 var path_processor = PathProcessor.new()
 var nested_collection_processor = NestedCollectionProcessor.new()
 
-var stats: Dictionary = {
-	"paths": 0,
-	"materials": 0,
-	"collisions": 0,
-	"resonance": 0,
-	"lods": 0,
-	"instances": 0,
-	"nested": 0,
-	"lights": 0,
-	"cameras": 0,
-	"anims": 0,
-	"physics": "",
-	"surface": ""
-}
+var stats: Dictionary = empty_stats()
+# The bone attachment processor moves nodes under the skeleton, which the walk may reach later.
+var _visited_node_ids: Dictionary = {}
 
 func _post_import(scene: Node) -> Object:
+	var result := _process_import(scene)
+	if result is Node:
+		NexusPreviewBounds.add_probe_if_meshless(result)
+	return result
+
+func _process_import(scene: Node) -> Object:
 	_reset_stats()
 
 	var gltf_path = get_source_file()
@@ -68,6 +61,7 @@ func _post_import(scene: Node) -> Object:
 	var export_type = scene_meta.get("export_type", "UNKNOWN")
 	var root_type = scene_meta.get("root_type", "Node3D")
 	scene = root_processor.ensure_vehicle_body_root(scene, scene_meta)
+	_apply_groups(scene, scene_meta)
 	scene.set_meta("_nexus_export_type", export_type)
 	scene_meta["_summary_gltf_path"] = gltf_path
 
@@ -90,7 +84,10 @@ func _post_import(scene: Node) -> Object:
 	return scene
 
 func _reset_stats() -> void:
-	stats = {
+	stats = empty_stats()
+
+static func empty_stats() -> Dictionary:
+	return {
 		"paths": 0,
 		"materials": 0,
 		"collisions": 0,
@@ -102,8 +99,22 @@ func _reset_stats() -> void:
 		"cameras": 0,
 		"anims": 0,
 		"physics": "",
-		"surface": ""
+		"surface": "",
+		"groups": ""
 	}
+
+func _apply_groups(root: Node, scene_meta: Dictionary) -> void:
+	var groups = scene_meta.get("godot_groups", [])
+	if not groups is Array:
+		return
+	var applied: PackedStringArray = []
+	for group in groups:
+		var group_name := str(group).strip_edges()
+		if group_name.is_empty():
+			continue
+		root.add_to_group(group_name, true)
+		applied.append(group_name)
+	stats.groups = ", ".join(applied)
 
 func _route_by_export_type(
 	scene: Node,
@@ -119,7 +130,11 @@ func _route_by_export_type(
 		return scene
 
 	if export_type == "MULTIMESH_MANIFEST":
-		return _process_multimesh_manifest(gltf_path, scene_meta)
+		var composite := _process_multimesh_manifest(gltf_path, scene_meta)
+		# The importer frees only the node _post_import returns.
+		if composite != null:
+			scene.free()
+		return composite
 
 	return null
 
@@ -145,19 +160,22 @@ func _process_scene_tree(
 
 	scene.set_meta("_nexus_gltf_path", gltf_path)
 	instancing_processor.reset_import_budget()
-	NexusSceneUtils.inject_nexus_node_extras_from_gltf(scene, gltf_path)
+	NexusGltfExtras.inject_nexus_node_extras_from_gltf(scene, gltf_path)
 	var swap_nexus_materials := NexusUtils.should_swap_nexus_materials(scene_meta)
 	if swap_nexus_materials:
-		NexusSceneUtils.inject_nexus_material_extras_from_gltf(scene, gltf_path)
+		NexusGltfExtras.inject_nexus_material_extras_from_gltf(scene, gltf_path)
 	NexusSceneUtils.reroll_duplicate_uuid_markers(scene)
 	if NexusExportOrder.is_lod_process_export_type(export_type):
 		NexusMeshSanitize.sanitize_scene_meshes(scene, gltf_path.get_file())
 	nested_collection_processor.process_scene(scene, stats)
 	var nodes_under_instance = _collect_nodes_under_instance(scene)
-	scene.set_meta("nexus_resonance_paths_used", [])
-	scene.set_meta("nexus_resonance_mesh_rid_to_path", {})
+	# Before the material pass, which copies vertex_color_use_as_albedo onto existing sidecars.
+	NexusGltfExtras.apply_vertex_color_flags_from_gltf(scene, gltf_path, nodes_under_instance)
+	resonance_processor.begin_scene()
+	_visited_node_ids.clear()
 	_process_node_recursively(scene, scene, scene_meta, nodes_under_instance)
 	if swap_nexus_materials:
+		material_processor.begin_swap_pass()
 		_process_materials_recursively(scene, nodes_under_instance)
 		material_processor.flush_index_if_dirty()
 	else:
@@ -171,9 +189,6 @@ func _process_scene_tree(
 
 	if not NexusImportContext.should_defer_external_scene_loads():
 		stats.instances += instancing_processor.retry_pending_instances(scene)
-		if NexusImportContext.is_instance_pass_active():
-			if not InstancingProcessor.has_unresolved_placeholders(scene):
-				scene.set_meta(InstancingProcessor.INSTANCES_RESOLVED_META, true)
 
 func _extract_animations_if_needed(
 	scene: Node,
@@ -223,6 +238,9 @@ func _process_node_recursively(
 	scene_meta: Dictionary,
 	nodes_under_instance: Dictionary = {}
 ) -> void:
+	if _visited_node_ids.has(node.get_instance_id()):
+		return
+	_visited_node_ids[node.get_instance_id()] = true
 	for i in range(node.get_child_count() - 1, -1, -1):
 		var child = node.get_child(i)
 		_process_node_recursively(child, root, scene_meta, nodes_under_instance)
@@ -234,6 +252,10 @@ func _process_node_recursively(
 
 	if node_meta.get("nexus_is_lod", false):
 		return
+
+	# Runs first so lights, instances and collision shapes that replace the node land under
+	# its ModifierBoneTarget3D.
+	bone_attachment_processor.process(node, node_meta, root)
 
 	if path_processor.process(node, node_meta, node.get_parent()):
 		stats.paths += 1
@@ -247,8 +269,6 @@ func _process_node_recursively(
 		return
 	if camera_processor.process(node, node_meta):
 		stats.cameras += 1
-	# Bone attachment must run before collision so shapes end up under ModifierBoneTarget3D.
-	bone_attachment_processor.process(node, node_meta, root)
 
 	var skip_geometry_processors = nodes_under_instance.has(node.get_instance_id())
 	if not skip_geometry_processors:
@@ -259,7 +279,6 @@ func _process_node_recursively(
 		if collision_processor.process(node, node_meta, scene_meta, root, stats):
 			return
 
-		vertex_color_processor.process(node, node_meta)
 		uv_layer_processor.process(node, node_meta)
 		node_processor.process(node, node_meta, scene_meta)
 
@@ -311,7 +330,7 @@ func _apply_animation_settings(scene: Node, meta: Dictionary) -> void:
 	stats.anims = anim_list.size()
 
 	if anim_list.size() > 0:
-		anim_player.set_meta("nexus_autoplay", anim_list[0])
+		anim_player.set_meta("nexus_autoplay", String(anim_list[0]))
 
 	var loop_data = meta.get("nexus_animation_loops", {})
 	var marker_data = meta.get("nexus_animation_markers", {})
@@ -343,15 +362,6 @@ func _print_compact_summary(
 	meta: Dictionary,
 	gltf_path: String = ""
 ) -> void:
-	var group = ""
-	var groups = meta.get("godot_groups", [])
-	if groups is Array:
-		var group_parts: PackedStringArray = []
-		for g in groups:
-			var label = str(g).strip_edges()
-			if not label.is_empty():
-				group_parts.append(label)
-		group = ", ".join(group_parts)
 	var script = meta.get("script_path", "").get_file()
 
 	var parts = []
@@ -366,7 +376,7 @@ func _print_compact_summary(
 	if stats.instances > 0: parts.append("%d Inst" % stats.instances)
 
 	var details = []
-	if not group.is_empty(): details.append("Grp: " + group)
+	if not stats.groups.is_empty(): details.append("Grp: " + stats.groups)
 	if not script.is_empty(): details.append("Scr: " + script)
 	if not stats.physics.is_empty(): details.append("Phy: " + stats.physics)
 	if not stats.surface.is_empty(): details.append("Srf: " + stats.surface)
@@ -390,14 +400,8 @@ func _empty_stats_label(export_type: String, gltf_path: String) -> String:
 func _gltf_has_skins_without_meshes(gltf_path: String) -> bool:
 	if gltf_path.is_empty() or not NexusUtils.is_gltf_container_path(gltf_path):
 		return false
-	var json_text := NexusUtils.get_gltf_json_text(gltf_path)
-	if json_text.is_empty():
-		return false
-	var json = JSON.new()
-	if json.parse(json_text) != OK:
-		return false
-	var gltf = json.get_data()
-	if gltf == null or not gltf is Dictionary:
+	var gltf := NexusUtils.get_gltf_json(gltf_path)
+	if gltf.is_empty():
 		return false
 	var skins = gltf.get("skins", [])
 	if not skins is Array or skins.is_empty():

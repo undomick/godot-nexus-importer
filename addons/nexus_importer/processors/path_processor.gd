@@ -1,5 +1,5 @@
 @tool
-extends Object
+extends RefCounted
 
 func process(node: Node, node_meta: Dictionary, parent: Node) -> bool:
 	if not node_meta.has("nexus_curve"):
@@ -46,10 +46,7 @@ func _build_curve_from_points(points_array: Array, is_cyclic: bool) -> Curve3D:
 			push_warning("Nexus Path: Curve point is not an array - skipped.")
 			continue
 		_add_curve_point(curve, p_data)
-
-	if is_cyclic and points_array.size() > 0:
-		_close_curve_if_needed(curve, points_array)
-
+	curve.closed = is_cyclic
 	return curve
 
 
@@ -64,19 +61,3 @@ func _add_curve_point(curve: Curve3D, p_data: Array) -> bool:
 	curve.add_point(pos, in_vec, out_vec)
 	curve.set_point_tilt(curve.point_count - 1, tilt)
 	return true
-
-
-func _close_curve_if_needed(curve: Curve3D, points_array: Array) -> void:
-	if points_array.is_empty():
-		return
-	if not points_array[0] is Array or not points_array[points_array.size() - 1] is Array:
-		return
-	if points_array[0].size() < 3 or points_array[points_array.size() - 1].size() < 3:
-		return
-	var p_start = Vector3(points_array[0][0], points_array[0][1], points_array[0][2])
-	var p_end_data = points_array[points_array.size() - 1]
-	var p_end = Vector3(p_end_data[0], p_end_data[1], p_end_data[2])
-	if p_start.distance_to(p_end) > 0.001:
-		_add_curve_point(curve, points_array[0])
-	if "closed" in curve:
-		curve.set("closed", true)

@@ -49,7 +49,7 @@ VoronoiOutput voronoi_f1(VoronoiParams params, float coord)
   float targetOffset = 0.0;
   float targetPosition = 0.0;
   for (int i = -1; i <= 1; i++) {
-    float cellOffset = i;
+    float cellOffset = float(i);
     float pointPosition = cellOffset +
                           hash_float_to_float(cellPosition + cellOffset) * params.randomness;
     float distanceToPoint = voronoi_distance(pointPosition, localPosition);
@@ -79,7 +79,7 @@ VoronoiOutput voronoi_f2(VoronoiParams params, float coord)
   float offsetF2 = 0.0;
   float positionF2 = 0.0;
   for (int i = -1; i <= 1; i++) {
-    float cellOffset = i;
+    float cellOffset = float(i);
     float pointPosition = cellOffset +
                           hash_float_to_float(cellPosition + cellOffset) * params.randomness;
     float distanceToPoint = voronoi_distance(pointPosition, localPosition);
@@ -115,7 +115,7 @@ VoronoiOutput voronoi_smooth_f1(VoronoiParams params, float coord)
   vec3 smoothColor = vec3(0.0);
   float h = -1.0;
   for (int i = -2; i <= 2; i++) {
-    float cellOffset = i;
+    float cellOffset = float(i);
     float pointPosition = cellOffset +
                           hash_float_to_float(cellPosition + cellOffset) * params.randomness;
     float distanceToPoint = voronoi_distance(pointPosition, localPosition);

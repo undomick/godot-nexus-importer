@@ -132,7 +132,33 @@ static func skeleton_bone_alias_map(skeleton: Skeleton3D) -> Dictionary:
 		var underscore := canonical.replace(":", "_")
 		if underscore != canonical:
 			lookup[underscore] = canonical
+		var export_name := _strip_bone_clash_suffix(canonical)
+		if not export_name.is_empty() and skeleton.find_bone(export_name) < 0:
+			lookup[export_name] = canonical
 	return lookup
+
+
+## Returns -1 when the skeleton has no bone for the exported (Blender) bone name.
+static func find_exported_bone(skeleton: Skeleton3D, export_bone_name: String) -> int:
+	var sanitized := export_bone_name.replace(":", "_").replace("/", "_")
+	var idx := skeleton.find_bone(sanitized)
+	if idx >= 0:
+		return idx
+	for i in range(skeleton.get_bone_count()):
+		if _strip_bone_clash_suffix(skeleton.get_bone_name(i)) == sanitized:
+			return i
+	return -1
+
+
+## GLTFDocument appends _2, _3, ... to a bone whose name a node or another bone already uses.
+static func _strip_bone_clash_suffix(bone_name: String) -> String:
+	var sep := bone_name.rfind("_")
+	if sep <= 0:
+		return ""
+	var digits := bone_name.substr(sep + 1)
+	if digits.is_empty() or not digits.lstrip("0123456789").is_empty() or int(digits) < 2:
+		return ""
+	return bone_name.substr(0, sep)
 
 
 static func resolve_skeleton_bone_suffix(suffix: String, bone_aliases: Dictionary) -> String:
@@ -154,17 +180,17 @@ static func _resolve_skeleton_track_fallback(
 	var parent := anim_player.get_parent()
 	if parent == null:
 		return NodePath()
-	var skel := _find_first_skeleton(parent)
+	var skel := find_first_skeleton(parent)
 	if skel == null:
 		return NodePath()
 	return join_track_path(anim_player.get_path_to(skel), suffix)
 
 
-static func _find_first_skeleton(node: Node) -> Skeleton3D:
+static func find_first_skeleton(node: Node) -> Skeleton3D:
 	if node is Skeleton3D:
 		return node
 	for child in node.get_children():
-		var found := _find_first_skeleton(child)
+		var found := find_first_skeleton(child)
 		if found:
 			return found
 	return null

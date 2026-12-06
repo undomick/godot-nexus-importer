@@ -86,7 +86,7 @@ func advance_pending_from_index(
 	if NexusImportContext.is_multimesh_post_import_active():
 		return 0
 	var queued := 0
-	for gltf_path in _multimesh_paths_from_index():
+	for gltf_path in NexusMultiMeshUtils.manifest_paths_from_index():
 		var stage_info := NexusMultiMeshUtils.multimesh_pipeline_stage_throttled(gltf_path)
 		var stage: String = str(stage_info.get("stage", ""))
 		if stage == NexusMultiMeshUtils.MULTIMESH_STAGE_INHERITED:
@@ -115,34 +115,6 @@ func handle_inherited_failure(
 			"Nexus MultiMesh: Inherited scene failed for '%s': %s"
 			% [gltf_path.get_file(), reason]
 		)
-
-func _multimesh_paths_from_index() -> Array[String]:
-	var asset_index := NexusUtils.load_index_json(
-		NexusPaths.asset_index_path(),
-		"asset_index.json",
-		false,
-	)
-	if asset_index.is_empty():
-		return []
-
-	var by_canonical: Dictionary = {}
-	for asset_id in asset_index.keys():
-		var entry = asset_index[asset_id]
-		if not entry is Dictionary:
-			continue
-		var rel_path: String = entry.get("relative_path", "")
-		if rel_path.is_empty():
-			continue
-		var gltf_path := NexusUtils.validate_index_path(rel_path)
-		if gltf_path.is_empty() or not FileAccess.file_exists(gltf_path):
-			continue
-		if NexusMultiMeshUtils.is_multimesh_manifest(gltf_path):
-			by_canonical[gltf_path] = true
-
-	var paths: Array[String] = []
-	for key in by_canonical.keys():
-		paths.append(key)
-	return paths
 
 func _request_multimesh_wave() -> void:
 	if _plugin and _plugin.has_method("request_multimesh_wave"):

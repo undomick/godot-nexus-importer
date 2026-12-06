@@ -1,5 +1,5 @@
 @tool
-extends Object
+extends RefCounted
 
 func process(node: Node, node_meta: Dictionary, scene_meta: Dictionary) -> void:
 	_process_visibility(node, node_meta)

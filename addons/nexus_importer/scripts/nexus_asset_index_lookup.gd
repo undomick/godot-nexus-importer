@@ -7,11 +7,14 @@ extends RefCounted
 const _SCAN_ROOTS: Array[String] = ["res://props", "res://assets"]
 
 static var _asset_id_to_gltf: Dictionary = {}
+## asset_id -> every glTF path that claims it, kept only for ids claimed by more than one.
+static var _shared_asset_ids: Dictionary = {}
 static var _index_mtime: int = -1
 
 
 static func invalidate_cache() -> void:
 	_asset_id_to_gltf.clear()
+	_shared_asset_ids.clear()
 	_index_mtime = -1
 
 
@@ -27,6 +30,7 @@ static func _ensure_cache() -> void:
 	if mtime == _index_mtime and not _asset_id_to_gltf.is_empty():
 		return
 	_asset_id_to_gltf.clear()
+	_shared_asset_ids.clear()
 	_index_mtime = mtime
 	for root in _SCAN_ROOTS:
 		if DirAccess.dir_exists_absolute(root):
@@ -66,7 +70,7 @@ static func _scan_dir(dir_path: String) -> void:
 				var meta := NexusUtils.get_nexus_metadata(full)
 				var asset_id := str(meta.get("asset_id", "")).strip_edges()
 				if not asset_id.is_empty():
-					_bind_asset_id(asset_id, full)
+					_bind_manifest_asset_id(asset_id, full)
 		name = dir.get_next()
 	dir.list_dir_end()
 
@@ -80,12 +84,30 @@ static func _bind_asset_id(asset_id: String, gltf_path: String) -> void:
 	_asset_id_to_gltf[asset_id] = canonical
 
 
+## Only manifests count: a stale index entry pointing elsewhere is not a second glTF.
+static func _bind_manifest_asset_id(asset_id: String, gltf_path: String) -> void:
+	var bound := str(_asset_id_to_gltf.get(asset_id, ""))
+	var canonical := NexusUtils.canonical_res_path(gltf_path)
+	if not bound.is_empty() and NexusUtils.path_identity_key(bound) != NexusUtils.path_identity_key(canonical):
+		var paths: PackedStringArray = _shared_asset_ids.get(asset_id, PackedStringArray([bound]))
+		if not canonical in paths:
+			paths.append(canonical)
+		_shared_asset_ids[asset_id] = paths
+	_bind_asset_id(asset_id, gltf_path)
+
+
 static func gltf_path_for_asset_id(asset_id: String) -> String:
 	var id := str(asset_id).strip_edges()
 	if id.is_empty():
 		return ""
 	_ensure_cache()
 	return str(_asset_id_to_gltf.get(id, ""))
+
+
+## The glTF paths of an asset id that more than one exported glTF claims; empty otherwise.
+static func gltf_paths_sharing_asset_id(asset_id: String) -> PackedStringArray:
+	_ensure_cache()
+	return _shared_asset_ids.get(str(asset_id).strip_edges(), PackedStringArray())
 
 
 static func index_entry_for_asset_id(asset_id: String) -> Dictionary:

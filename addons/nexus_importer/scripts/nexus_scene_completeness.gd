@@ -37,6 +37,11 @@ static func is_verified_recently(gltf_path: String) -> bool:
 
 static func verify_and_mark(gltf_path: String, tscn_path: String) -> bool:
 	var ok := scene_is_complete(gltf_path, tscn_path)
+	# The cache vouches for the preferred scene only: needs_scene_processing reads it per glTF.
+	var preferred_style := NexusSceneUtils.preferred_scene_style_for_gltf(gltf_path)
+	var preferred_path := NexusPaths.scene_path_for(gltf_path, preferred_style)
+	if tscn_path.simplify_path() != preferred_path.simplify_path():
+		return ok
 	var key := NexusUtils.dict_bind_path(_verified_cache, gltf_path)
 	_verified_cache[key] = {
 		"frame": Engine.get_process_frames(),
@@ -63,13 +68,23 @@ static func scene_is_complete(gltf_path: String, tscn_path: String) -> bool:
 		return false
 
 	var meta := NexusUtils.get_nexus_metadata(gltf_path)
-	var scene_style := NexusSceneUtils.preferred_scene_style_for_gltf(gltf_path)
+	var scene_style := _scene_style_of(gltf_path, tscn_path)
 	var export_type := str(meta.get("export_type", ""))
 	var ok := _root_structure_is_complete(root, gltf_path, meta, scene_style)
 	if ok:
 		ok = _type_specific_is_complete(root, gltf_path, meta, export_type)
 	root.free()
 	return ok
+
+
+## Scenes at neither derived path, such as a renamed copy, fall back to the glTF's preferred style.
+static func _scene_style_of(gltf_path: String, tscn_path: String) -> String:
+	var path := tscn_path.simplify_path()
+	if path == NexusPaths.inherited_path_for(gltf_path).simplify_path():
+		return NexusPaths.SCENE_STYLE_INHERITED
+	if path == NexusPaths.wrapper_path_for(gltf_path).simplify_path():
+		return NexusPaths.SCENE_STYLE_WRAPPER
+	return NexusSceneUtils.preferred_scene_style_for_gltf(gltf_path)
 
 
 static func _root_structure_is_complete(
@@ -91,7 +106,7 @@ static func _root_structure_is_complete(
 		if current_path != target_script_path:
 			return false
 
-	if scene_style != NexusPaths.SCENE_STYLE_WRAPPER:
+	if scene_style != NexusPaths.SCENE_STYLE_WRAPPER and NexusSceneUtils.resonance_extension_active():
 		var expected := _expected_resonance_count(gltf_path)
 		if expected > 0 and _count_resonance_geometry_children(resonance_root) < expected:
 			return false
@@ -112,14 +127,8 @@ static func _type_specific_is_complete(
 static func _expected_resonance_count(gltf_path: String) -> int:
 	if gltf_path.is_empty():
 		return 0
-	var json_text := NexusUtils.get_gltf_json_text(gltf_path)
-	if json_text.is_empty():
-		return 0
-	var json := JSON.new()
-	if json.parse(json_text) != OK:
-		return 0
-	var gltf = json.get_data()
-	if gltf == null:
+	var gltf := NexusUtils.get_gltf_json(gltf_path)
+	if gltf.is_empty():
 		return 0
 	var count := 0
 	var nodes = gltf.get("nodes", [])

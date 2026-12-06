@@ -1,5 +1,5 @@
 @tool
-extends Object
+extends RefCounted
 
 func process(scene_root: Node, stats: Dictionary) -> void:
 	_process_node_recursive(scene_root, stats)
